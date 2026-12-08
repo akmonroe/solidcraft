@@ -163,15 +163,30 @@ thread_local! {
     pub static TEST_CLIPBOARD: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
 }
 
+/// Where the clipboard's text comes from on Android, whose clipboard only its Java side reads:
+/// the host sets it at start ([`set_clipboard_reader`]).
+#[cfg(target_os = "android")]
+static CLIPBOARD_READER: std::sync::OnceLock<fn() -> Option<String>> = std::sync::OnceLock::new();
+
+/// Read the system clipboard's text with `read` (the Android host).
+#[cfg(target_os = "android")]
+pub fn set_clipboard_reader(read: fn() -> Option<String>) {
+    let _ = CLIPBOARD_READER.set(read);
+}
+
 /// The system clipboard's text, if it holds any.
 fn clipboard_text() -> Option<String> {
     #[cfg(test)]
     {
         TEST_CLIPBOARD.with(|c| c.borrow().clone())
     }
-    #[cfg(all(not(test), not(target_arch = "wasm32")))]
+    #[cfg(all(not(test), not(any(target_arch = "wasm32", target_os = "android"))))]
     {
         arboard::Clipboard::new().and_then(|mut c| c.get_text()).ok().filter(|t| !t.is_empty())
+    }
+    #[cfg(all(not(test), target_os = "android"))]
+    {
+        CLIPBOARD_READER.get().and_then(|read| read()).filter(|t| !t.is_empty())
     }
     #[cfg(all(not(test), target_arch = "wasm32"))]
     {

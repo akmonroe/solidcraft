@@ -4802,7 +4802,7 @@ impl SolveApp {
     /// goes through here: [`i18n::tr_diagnostic`] looks for engine sentences anywhere in a text,
     /// so a file named like one would be rewritten. Translate any engine error that is part of
     /// the text with [`i18n::tr_diagnostic`] before building it.
-    pub(crate) fn set_localized_status(&mut self, text: String, error: bool) {
+    pub fn set_localized_status(&mut self, text: String, error: bool) {
         self.messages.push(&text, error, now_ms());
         self.status = Some((text, self.status_now_ms(), error));
         // Stickiness is matched by time; a frame clock gives two messages one time, so a new

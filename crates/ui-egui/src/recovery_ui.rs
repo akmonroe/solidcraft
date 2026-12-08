@@ -362,6 +362,25 @@ pub fn restore_after_crash(app: &mut SolveApp, runs: &[recovery::Run]) -> usize 
     count
 }
 
+/// Bring back every unsaved design earlier runs left, at once, without the "Recover unsaved
+/// design?" window: the Android app's start, where the app being ended in the background is no
+/// crash and only this app ever writes the folder. Returns how many are being brought back.
+pub fn restore_all(app: &mut SolveApp) -> usize {
+    let Some(dir) = app.autosave.as_ref().map(|a| a.dir.to_string_lossy().to_string()) else { return 0 };
+    let mut count = 0;
+    for entry in std::mem::take(&mut app.recoverable) {
+        let kind = crate::file_load::Kind::Recover { id: entry.id.clone(), dir: Some(dir.clone()) };
+        match crate::file_load::begin_request(app, crate::file_load::Request::new(&entry.name, kind)) {
+            Ok(()) => count += 1,
+            Err(e) => {
+                log::warn!("recovery: {}: {e}", entry.name);
+                app.recoverable.push(entry);
+            }
+        }
+    }
+    count
+}
+
 pub(crate) fn ago(secs: u64) -> String {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(secs);
     ago_between(now, secs)

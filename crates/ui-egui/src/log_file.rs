@@ -40,6 +40,8 @@ static DIR: OnceLock<PathBuf> = OnceLock::new();
 struct FileLog {
     file: Mutex<Option<File>>,
     written: AtomicU64,
+    /// Where each line also goes, unfiltered by the file's size cap (Android's logcat).
+    mirror: Option<Box<dyn Log>>,
 }
 
 fn ours(target: &str) -> bool {
@@ -54,6 +56,9 @@ impl Log for FileLog {
     fn log(&self, r: &Record) {
         if !self.enabled(r.metadata()) {
             return;
+        }
+        if let Some(mirror) = &self.mirror {
+            mirror.log(r);
         }
         let secs = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
         let mut line = format!("{} [{} {}] {}", solidcraft_engine::crash::utc(secs), r.level().as_str().to_ascii_lowercase(), r.target(), r.args());
@@ -85,6 +90,9 @@ impl Log for FileLog {
             && let Some(f) = file.as_mut()
         {
             let _ = f.flush();
+        }
+        if let Some(mirror) = &self.mirror {
+            mirror.flush();
         }
     }
 }
@@ -141,6 +149,12 @@ pub fn run_header(pid: u32, start: &str) -> String {
 /// [`FILE`], starting with [`run_header`]. Returns the file, or `None` when it could not be made or
 /// a logger was already installed.
 pub fn install(dir: &Path) -> Option<PathBuf> {
+    install_mirrored(dir, None)
+}
+
+/// [`install`], with every line also handed to `mirror` (Android's logcat, which is where its
+/// developer tools read an app's log).
+pub fn install_mirrored(dir: &Path, mirror: Option<Box<dyn Log>>) -> Option<PathBuf> {
     fs::create_dir_all(dir).ok()?;
     let path = dir.join(FILE);
     rotate(dir);
@@ -149,7 +163,7 @@ pub fn install(dir: &Path) -> Option<PathBuf> {
     let secs = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let _ = writeln!(file, "{}", run_header(std::process::id(), &solidcraft_engine::crash::utc(secs)));
     let written = file.metadata().map_or(0, |m| m.len());
-    let logger = FileLog { file: Mutex::new(Some(file)), written: AtomicU64::new(written) };
+    let logger = FileLog { file: Mutex::new(Some(file)), written: AtomicU64::new(written), mirror };
     log::set_boxed_logger(Box::new(logger)).ok()?;
     log::set_max_level(LevelFilter::Info);
     let _ = DIR.set(dir.to_path_buf());
