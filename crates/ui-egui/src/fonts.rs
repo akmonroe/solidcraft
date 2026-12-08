@@ -678,6 +678,9 @@ fn draws_simplified_chinese(bytes: &[u8]) -> bool {
 /// on every desktop system (#3376, #12670: covers distro layouts like openSUSE, Flatpak, and per-user installs).
 #[cfg(not(target_arch = "wasm32"))]
 fn system_font_dirs() -> Vec<std::path::PathBuf> {
+    #[cfg(target_os = "android")]
+    return vec![std::path::PathBuf::from("/system/fonts")];
+    #[cfg(not(target_os = "android"))]
     let mut dirs = Vec::new();
     #[cfg(target_os = "windows")]
     {
@@ -708,8 +711,7 @@ fn system_font_dirs() -> Vec<std::path::PathBuf> {
             dirs.push(std::path::PathBuf::from(home).join(".fonts"));
         }
     }
-    #[cfg(target_os = "android")]
-    dirs.push(std::path::PathBuf::from("/system/fonts"));
+    #[cfg(not(target_os = "android"))]
     dirs
 }
 

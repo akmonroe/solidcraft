@@ -830,6 +830,10 @@ fn cmd_android() -> Result<(), String> {
             "--",
             "-D",
             "warnings",
+            // Android has no native thread-locals: std's `thread_local!` expands to its key-based
+            // form there, where this lint fires on initializers that are `const` already.
+            "-A",
+            "clippy::missing_const_for_thread_local",
         ]);
         c.env(format!("CC_{}", target.replace('-', "_")), &clang);
         c.env(format!("AR_{}", target.replace('-', "_")), bin.join("llvm-ar"));
