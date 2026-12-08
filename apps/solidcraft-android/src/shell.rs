@@ -487,6 +487,8 @@ struct Shell {
     first_start: bool,
     /// The app is in the background (saved for it, no frame since): the crash journal knows.
     away: bool,
+    /// Unsaved designs from the run before are still opening (`resume::RESTORING`).
+    restoring: bool,
 }
 
 /// How often the settings are compared with those written (they are written when they differ).
@@ -544,6 +546,7 @@ impl Shell {
             prefs_checked: Instant::now(),
             first_start: stored.is_none(),
             away: false,
+            restoring: false,
         };
         shell.written_prefs = Some(shell.solve.prefs());
         shell.resume(&crashed);
@@ -579,16 +582,39 @@ impl Shell {
         // The files whose unsaved copy comes back.
         let recovered: Vec<String> = app.recoverable.iter().filter_map(|e| e.path.clone()).collect();
         let recorded = previous.as_ref().and_then(|run| solidcraft_engine::recovery::open_designs_of(&dir, run)).map(|open| open.files);
-        let (planned, stuck) = solidcraft_ui_egui::documents::reopen_plan(app, Some(&dir));
-        let reopen = resume::reopen(recorded, planned, &recovered, &stuck);
+        // The desktop's reopen guard (#5064, `documents::reopen_plan`): a start that died while
+        // reopening designs makes the next one reopen none. Only the designs reopened here are
+        // marked: a copy brought back below is not reopened, and its mark would stay.
+        let stuck = solidcraft_engine::recovery::stuck_reopen(&dir);
+        let reopen = if stuck.is_empty() {
+            resume::reopen(recorded, solidcraft_ui_egui::documents::designs_to_reopen(app), &recovered, &[])
+        } else {
+            solidcraft_engine::recovery::clear_reopen(&dir);
+            Vec::new()
+        };
+        solidcraft_engine::recovery::begin_reopen(&dir, &reopen);
         solidcraft_engine::recovery::prune_open_designs(&dir);
         solidcraft_ui_egui::open_elsewhere::start(app);
         for file in &reopen {
             app.open_chosen_file(file);
         }
         // Every unsaved design an earlier run left comes back without asking: on Android the app
-        // being ended in the background is no crash.
-        let restored = solidcraft_ui_egui::recovery_ui::restore_all(app);
+        // being ended in the background is no crash. Unless the start before ended while bringing
+        // them back: then they wait in Recover on the start page rather than stopping this start too.
+        let unrestored = resume::stuck_restoring(&dir);
+        let restored = if unrestored.is_empty() {
+            let names: Vec<String> = app.recoverable.iter().map(|e| e.name.clone()).collect();
+            resume::begin_restoring(&dir, &names);
+            solidcraft_ui_egui::recovery_ui::restore_all(app)
+        } else {
+            let text = solidcraft_ui_egui::tr!(app, "android.restore_skipped", names = &unrestored.join(", "));
+            app.set_localized_status(text, true);
+            0
+        };
+        self.restoring = restored > 0;
+        if !self.restoring {
+            resume::end_restoring(&dir);
+        }
         if reopen.is_empty() && restored == 0 {
             solidcraft_ui_egui::prefs::apply_new_design(app);
             if app.preferences.home_on_launch(false, false, false) {
@@ -816,6 +842,12 @@ impl eframe::App for Shell {
         self.solve.session.crash_journal = solidcraft_engine::crash::enabled();
         self.gpu_step();
         self.solve.logic(ctx);
+        if self.restoring && self.solve.file_load.idle() {
+            self.restoring = false;
+            if let Some(dir) = &self.solve.reopen_guard_dir {
+                resume::end_restoring(dir);
+            }
+        }
         if self.solve.ready_to_quit() {
             java::quit();
         } else if self.solve.quit_requested {

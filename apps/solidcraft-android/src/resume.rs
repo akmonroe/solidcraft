@@ -5,7 +5,9 @@
 //! copy of every change (`recovery_ui`'s `keep_current`), so little or nothing is lost.
 //!
 //! The run before is known by its marker in the recovery folder ([`MARKER`]): its process id and
-//! start time, which name what it left there (`recovery::Run`).
+//! start time, which name what it left there (`recovery::Run`). As the desktop's reopen guard
+//! skips a design the last start died while reopening, a design whose unsaved copy the last start
+//! died while bringing back is left to Recover on the start page ([`RESTORING`]).
 
 use std::path::Path;
 
@@ -45,6 +47,44 @@ fn write_marker(dir: &Path, run: RunMarker) -> std::io::Result<()> {
     crate::write_atomic(&dir.join(MARKER), &bytes)
 }
 
+/// The marker of the unsaved designs a start is bringing back, in the recovery folder.
+pub const RESTORING: &str = "android-restoring.json";
+
+/// A start is about to bring back the unsaved copies of `designs` (their names): they are listed
+/// until they have opened ([`end_restoring`]).
+pub fn begin_restoring(dir: &Path, designs: &[String]) {
+    if designs.is_empty() {
+        return;
+    }
+    let written = serde_json::to_vec(designs).map_err(std::io::Error::other).and_then(|bytes| crate::write_atomic(&dir.join(RESTORING), &bytes));
+    if let Err(e) = written {
+        log::warn!("resume: the restore marker was not written: {e}");
+    }
+}
+
+/// The designs the start before was bringing back when it ended: a design whose copy stops the
+/// app while it opens would stop every start, so a start that finds some lists them and leaves
+/// them to Recover on the start page. The marker goes with this read.
+pub fn stuck_restoring(dir: &Path) -> Vec<String> {
+    let path = dir.join(RESTORING);
+    let stuck = std::fs::metadata(&path)
+        .ok()
+        .filter(|m| m.is_file() && m.len() <= MAX_RESTORING_BYTES)
+        .and_then(|_| std::fs::read(&path).ok())
+        .and_then(|bytes| serde_json::from_slice::<Vec<String>>(&bytes).ok())
+        .unwrap_or_default();
+    end_restoring(dir);
+    stuck
+}
+
+/// The copies have opened (or failed to): nothing is being brought back.
+pub fn end_restoring(dir: &Path) {
+    let _ = std::fs::remove_file(dir.join(RESTORING));
+}
+
+/// A list of names: anything bigger is not one.
+const MAX_RESTORING_BYTES: u64 = 64 << 10;
+
 /// The design files to reopen, each once, in order: those the run before recorded as open
 /// (`recorded`, when it left a record) or else those the settings kept at its last close
 /// (`saved`); less those whose unsaved copy comes back instead (`recovered`, the files those
@@ -77,6 +117,24 @@ mod tests {
         std::fs::write(dir.join(MARKER), vec![b' '; 5000]).unwrap();
         assert_eq!(take_previous(&dir, second), None, "an oversized marker is not read");
         assert_eq!(take_previous(&dir, first), Some(second));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_start_that_ends_while_bringing_designs_back_leaves_them_to_the_next_start_once() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-android-restoring-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(stuck_restoring(&dir).is_empty(), "nothing was being brought back");
+        let designs = vec!["Bracket".to_string(), "Lid".to_string()];
+        begin_restoring(&dir, &designs);
+        assert_eq!(stuck_restoring(&dir), designs, "the start ended before they opened");
+        assert!(stuck_restoring(&dir).is_empty(), "said once: the start after reopens normally");
+        begin_restoring(&dir, &designs);
+        end_restoring(&dir);
+        assert!(stuck_restoring(&dir).is_empty(), "they opened");
+        std::fs::write(dir.join(RESTORING), vec![b'['; 70_000]).unwrap();
+        assert!(stuck_restoring(&dir).is_empty(), "an oversized marker is not read");
+        assert!(!dir.join(RESTORING).exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
