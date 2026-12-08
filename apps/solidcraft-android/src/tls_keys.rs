@@ -78,11 +78,16 @@ struct Table {
 }
 
 fn encode(slot: usize) -> Key {
-    (OURS | slot as u32) as Key
+    Key::from_ne_bytes((OURS | slot as u32).to_ne_bytes())
+}
+
+/// A key's bits: bionic's keys are `int`, glibc's `unsigned int`.
+fn bits(key: Key) -> u32 {
+    u32::from_ne_bytes(key.to_ne_bytes())
 }
 
 fn decode(key: Key) -> Option<usize> {
-    let bits = key as u32;
+    let bits = bits(key);
     let slot = (bits & !MARK) as usize;
     (bits & MARK == OURS && slot < MAX_KEYS).then_some(slot)
 }
@@ -382,7 +387,7 @@ mod tests {
     /// A destructor that leaves a value behind in another key: a later pass ends it.
     unsafe extern "C" fn note_end_and_set_later(value: *mut c_void) {
         ENDED.lock().unwrap().push(value.addr());
-        let later = (LATER.load(Ordering::Acquire) as u32) as Key;
+        let later = Key::from_ne_bytes((LATER.load(Ordering::Acquire) as u32).to_ne_bytes());
         assert_eq!(unsafe { setspecific(later, ptr::without_provenance(99)) }, 0);
     }
 
@@ -393,7 +398,7 @@ mod tests {
         let first = make(Some(note_end_and_set_later));
         let later = make(Some(note_end));
         let unset = make(Some(note_end));
-        LATER.store(u64::from(later as u32), Ordering::Release);
+        LATER.store(u64::from(bits(later)), Ordering::Release);
         std::thread::spawn(move || {
             assert_eq!(unsafe { setspecific(first, value(5)) }, 0);
             assert_eq!(unsafe { setspecific(unset, value(6)) }, 0);
