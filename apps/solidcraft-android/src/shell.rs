@@ -1,0 +1,916 @@
+//! The app on Android: the start (folders, log, crash reports, graphics), the eframe app around
+//! `SolveApp`, and what the platform asks of it: the documents the pickers answer with, the
+//! on-screen keyboard, the screen insets, the Back key, the clipboard, and the app going into the
+//! background, where Android may end it without asking.
+
+use std::cell::RefCell;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use eframe::wgpu;
+use solidcraft_engine::Session;
+use solidcraft_ui_egui::{OpenFilter, Services, SolveApp};
+use winit::platform::android::activity::AndroidApp;
+
+use crate::documents::{self, Answers, Links, Outgoing, Purpose, Stamp, State};
+use crate::graphics;
+use crate::insets::Insets;
+use crate::keyboard::{self, Typed, Visibility};
+use crate::pointers::Pointers;
+use crate::{java, logcat, resume};
+
+/// The scene's depth and stencil bits (a float depth where the device has it), as the desktop's.
+const DEPTH_BITS: u8 = 24;
+const FLOAT_DEPTH_BITS: u8 = 32;
+const STENCIL_BITS: u8 = 8;
+
+/// Where the app keeps its files. The Activity sets `HOME` (the app's private folder) and
+/// `TMPDIR` (its cache) before the library starts, and the engine finds its own folders from
+/// them (`XDG_*`).
+#[derive(Clone, Debug)]
+struct Folders {
+    private: PathBuf,
+    cache: PathBuf,
+}
+
+impl Folders {
+    fn find(app: &AndroidApp) -> Folders {
+        let env = |key: &str| std::env::var_os(key).filter(|v| !v.is_empty()).map(PathBuf::from);
+        let private = env("HOME").or_else(|| app.internal_data_path()).unwrap_or_else(std::env::temp_dir);
+        let cache = env("TMPDIR").unwrap_or_else(|| private.join("cache"));
+        Folders { private, cache }
+    }
+    /// eframe's settings (`app.ron`) and `graphics.json`.
+    fn settings(&self) -> PathBuf {
+        self.private.join(".config").join("solidcraft")
+    }
+    /// The working copies of designs linked to their documents, and the links.
+    fn linked(&self) -> PathBuf {
+        self.private.join("documents")
+    }
+    /// Copies of other documents opened to read (a STEP file, a mesh). Kept: what an import
+    /// writes beside its file (a STEP's parts saved as separate files) lives there too.
+    fn inbox(&self) -> PathBuf {
+        self.private.join("imports")
+    }
+    /// Exports on their way to their documents.
+    fn outbox(&self) -> PathBuf {
+        self.cache.join("outbox")
+    }
+}
+
+/// The wgpu backends for an API a start tries ([`graphics::Record::tried`]).
+fn backends(tried: &str) -> wgpu::Backends {
+    match tried {
+        "gl" => wgpu::Backends::GL,
+        "vulkan" => wgpu::Backends::VULKAN,
+        _ => wgpu::Backends::VULKAN | wgpu::Backends::GL,
+    }
+}
+
+/// The window's graphics setup: wgpu on `backends`, the device the viewport asks for
+/// (`window_device_request`).
+fn wgpu_options(backends: wgpu::Backends) -> eframe::egui_wgpu::WgpuConfiguration {
+    let mut options = eframe::egui_wgpu::WgpuConfiguration::default();
+    if let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = &mut options.wgpu_setup {
+        setup.instance_descriptor.backends = backends;
+        setup.power_preference = wgpu::PowerPreference::HighPerformance;
+        let base = setup.device_descriptor.clone();
+        setup.device_descriptor = std::sync::Arc::new(move |adapter| solidcraft_viewport_gpu::window_device_request(adapter, base(adapter)));
+    }
+    options
+}
+
+/// Run the app until the Activity is destroyed.
+pub fn run(app: AndroidApp) {
+    let folders = Folders::find(&app);
+    let log_dir = solidcraft_engine::recovery::data_dir().map(|dir| dir.join("logs"));
+    if log_dir.as_deref().and_then(|dir| solidcraft_ui_egui::log_file::install_mirrored(dir, Some(Box::new(logcat::Logcat)))).is_none()
+        && log::set_boxed_logger(Box::new(logcat::Logcat)).is_ok()
+    {
+        log::set_max_level(log::LevelFilter::Info);
+    }
+    solidcraft_engine::io::set_source_commit(env!("SOLIDCRAFT_COMMIT"));
+    solidcraft_ui_egui::help::set_build(env!("SOLIDCRAFT_SHORT_COMMIT"), env!("SOLIDCRAFT_BUILD_DATE"));
+    log::info!(
+        "SolidCraft {} ({}) started on Android (API {}), files in {}",
+        solidcraft_ui_egui::help::VERSION,
+        solidcraft_ui_egui::help::commit(),
+        AndroidApp::sdk_version(),
+        folders.private.display()
+    );
+    if let Err(e) = java::init() {
+        log::error!("Android: the Activity cannot be called: {e}");
+    }
+    solidcraft_ui_kit::set_clipboard_reader(java::clipboard);
+    solidcraft_engine::kernel::start();
+    solidcraft_engine::kernel::rigor::follow_designs();
+    solidcraft_engine::use_step_import_store();
+    solidcraft_engine::plugin::configure_compile_cache();
+    solidcraft_ui_egui::i18n::install();
+    solidcraft_look::install_tables();
+    solidcraft_ui_egui::workspace::install_tabs();
+    solidcraft_ui_egui::navigation_slots::install();
+    solidcraft_engine::timing::profile_from_env();
+    let crashed = solidcraft_engine::crash::default_dir()
+        .map(|dir| {
+            let build = solidcraft_engine::crash::Build {
+                version: solidcraft_ui_egui::help::VERSION,
+                commit: solidcraft_ui_egui::help::commit(),
+                built: solidcraft_ui_egui::help::build_date(),
+            };
+            solidcraft_engine::crash::install(dir, build)
+        })
+        .unwrap_or_default();
+    logcat::install_panic_hook();
+    let settings = folders.settings();
+    let start = graphics::start(&settings);
+    solidcraft_engine::crash::phase("window");
+    let options = eframe::NativeOptions {
+        android_app: Some(app.clone()),
+        persistence_path: Some(settings.join("app.ron")),
+        // The window's pass (egui's) has no depth and one sample: the viewport draws its scene
+        // offscreen with its own, as on the desktop.
+        depth_buffer: 0,
+        stencil_buffer: 0,
+        multisampling: 1,
+        wgpu_options: wgpu_options(backends(&start.record.tried)),
+        ..Default::default()
+    };
+    let tried = start.record.tried.clone();
+    let result = eframe::run_native(
+        "SolidCraft",
+        options,
+        Box::new(move |cc| Shell::new(cc, app, folders, crashed, start).map(|shell| Box::new(shell) as Box<dyn eframe::App>)),
+    );
+    if let Err(e) = result {
+        log::error!("SolidCraft could not start on {tried}: {e}");
+    }
+    solidcraft_engine::crash::end_session();
+}
+
+/// A copy between a document and a file, running on a worker.
+enum Copied {
+    /// A picked document copied in, for picker request `request` (`None`: opened from another app).
+    In { request: Option<u32>, path: PathBuf, uri: String, name: String, link: bool, result: Result<(), String> },
+    /// A linked design's save copied out, at this stamp of its file.
+    Saved { path: String, name: String, stamp: Stamp, result: Result<(), String> },
+    /// An export copied to its document.
+    Exported { path: PathBuf, name: String, result: Result<(), String> },
+}
+
+/// What the status line says about a document.
+enum Notice {
+    /// An export reached its document.
+    Saved { name: String },
+    /// A document could not be copied in.
+    Unreadable { name: String, reason: String },
+    /// A linked design was saved in the app, but its document was not updated.
+    NotWritten { name: String, reason: String },
+    /// An export could not be copied to its document.
+    ExportFailed { name: String, reason: String },
+    /// A folder for a document's copy could not be made.
+    Failed { name: String, reason: String },
+}
+
+impl Notice {
+    fn show(self, app: &mut SolveApp) {
+        use solidcraft_ui_egui::tr;
+        let (text, error) = match self {
+            Notice::Saved { name } => (tr!(app, "ui.saved_to", path = &name), false),
+            Notice::Unreadable { name, reason } => (tr!(app, "android.document_unreadable", name = &name, reason = &reason), true),
+            Notice::NotWritten { name, reason } => (tr!(app, "android.document_not_written", name = &name, reason = &reason), true),
+            Notice::ExportFailed { name, reason } | Notice::Failed { name, reason } => {
+                (tr!(app, "android.export_not_written", name = &name, reason = &reason), true)
+            }
+        };
+        app.set_localized_status(text, error);
+    }
+}
+
+/// The documents side of the app: the pickers waiting for answers, the designs linked to their
+/// documents, the exports on their way out and the copies running. Shared with the picker
+/// services in `SolveApp::services`.
+struct Documents {
+    folders: Folders,
+    answers: Answers,
+    links: Links,
+    outgoing: Vec<Outgoing>,
+    /// Paths being copied now (a save is not copied out twice at once).
+    copying: Vec<PathBuf>,
+    done_tx: mpsc::Sender<Copied>,
+    done_rx: mpsc::Receiver<Copied>,
+    ctx: egui::Context,
+    /// When the links and exports were last looked at.
+    checked: Instant,
+}
+
+/// The design files the app links to their documents: a design saved again writes its document.
+const DESIGN_EXTENSIONS: [&str; 5] = ["sc", "scprt", "scasm", "solidcraft", "scdwg"];
+
+fn is_design(name: &str) -> bool {
+    documents::extension(name).is_some_and(|e| DESIGN_EXTENSIONS.contains(&e.as_str()))
+}
+
+/// How often the links and exports are looked at (a stat of each file).
+const CHECK_EVERY: Duration = Duration::from_millis(400);
+
+impl Documents {
+    fn new(folders: Folders, ctx: &egui::Context) -> Documents {
+        let (done_tx, done_rx) = mpsc::channel();
+        let mut links = Links::load(&folders.linked().join("links.json"));
+        links.prune();
+        // Exports are only ever on their way to their documents: those an earlier run left are
+        // gone with it.
+        let _ = std::fs::remove_dir_all(folders.outbox());
+        Documents {
+            folders,
+            answers: Answers::default(),
+            links,
+            outgoing: Vec::new(),
+            copying: Vec::new(),
+            done_tx,
+            done_rx,
+            ctx: ctx.clone(),
+            checked: Instant::now(),
+        }
+    }
+
+    fn save_links(&self) {
+        if let Err(e) = self.links.save(&self.folders.linked().join("links.json")) {
+            log::warn!("documents: the links were not saved: {e}");
+        }
+    }
+
+    /// Open's picker: the document is copied in, and the copy opened.
+    fn pick_open(&mut self, filters: &[OpenFilter]) -> solidcraft_ui_egui::FilePickerFuture {
+        let extensions = OpenFilter::every(filters);
+        let (request, answer) = self.answers.ask(Purpose::Open { extensions });
+        // Providers type CAD files as they like (most as application/octet-stream), so the
+        // picker offers every document and the engine reads the format from the name.
+        java::pick_open(request, &[]);
+        Box::pin(answer)
+    }
+
+    /// Save As's and an export's picker: the engine writes a file of the app's, which goes to
+    /// the document picked.
+    fn pick_save(&mut self, name: &str, extensions: &[&str]) -> solidcraft_ui_egui::FilePickerFuture {
+        let design = extensions.iter().any(|e| DESIGN_EXTENSIONS.contains(e));
+        let ext = documents::extension(name).or_else(|| extensions.first().map(|e| e.to_string())).unwrap_or_default();
+        let name = documents::safe_name(name, Some(&ext));
+        let (request, answer) = self.answers.ask(if design { Purpose::SaveDesign } else { Purpose::Export });
+        java::pick_save(request, &name, documents::mime_for(&name));
+        Box::pin(answer)
+    }
+
+    /// A picker answered (`uri`: `None` when cancelled).
+    fn picked(&mut self, request: u32, uri: Option<String>, name: Option<String>, notices: &mut Vec<Notice>) {
+        let Some(purpose) = self.answers.purpose(request).cloned() else { return };
+        let Some(uri) = uri else {
+            self.answers.answer(request, None);
+            return;
+        };
+        let given = name.unwrap_or_default();
+        match purpose {
+            Purpose::Open { extensions } => {
+                let name = documents::safe_name(&given, extensions.first().map(String::as_str));
+                let link = is_design(&name);
+                let root = if link { self.folders.linked() } else { self.folders.inbox() };
+                let path = documents::file_for(&root, &uri, &name);
+                self.copy_in(Some(request), path, uri, name, link);
+            }
+            Purpose::SaveDesign => {
+                let name = documents::safe_name(&given, Some("sc"));
+                let path = documents::file_for(&self.folders.linked(), &uri, &name);
+                if let Some(dir) = path.parent()
+                    && let Err(e) = std::fs::create_dir_all(dir)
+                {
+                    notices.push(Notice::Failed { name, reason: e.to_string() });
+                    self.answers.answer(request, None);
+                    return;
+                }
+                let text = path.to_string_lossy().into_owned();
+                self.links.link(&text, &uri, &name, Stamp::of(&path));
+                self.save_links();
+                self.answers.answer(request, Some(text));
+            }
+            Purpose::Export => {
+                let name = documents::safe_name(&given, None);
+                let path = self.folders.outbox().join(request.to_string()).join(&name);
+                if let Some(dir) = path.parent()
+                    && let Err(e) = std::fs::create_dir_all(dir)
+                {
+                    notices.push(Notice::Failed { name, reason: e.to_string() });
+                    self.answers.answer(request, None);
+                    return;
+                }
+                self.outgoing.push(Outgoing::new(path.clone(), &uri, &name, Instant::now()));
+                self.answers.answer(request, Some(path.to_string_lossy().into_owned()));
+            }
+        }
+    }
+
+    /// Another app handed over a document ("Open with"): copied in, then opened.
+    fn opened(&mut self, uri: String, name: String, writable: bool) {
+        let name = documents::safe_name(&name, None);
+        let link = writable && is_design(&name);
+        let root = if is_design(&name) { self.folders.linked() } else { self.folders.inbox() };
+        let path = documents::file_for(&root, &uri, &name);
+        self.copy_in(None, path, uri, name, link);
+    }
+
+    fn copy_in(&mut self, request: Option<u32>, path: PathBuf, uri: String, name: String, link: bool) {
+        let done = self.done_tx.clone();
+        let ctx = self.ctx.clone();
+        self.copying.push(path.clone());
+        let job = path.clone();
+        let spawned = std::thread::Builder::new().name("document in".into()).spawn(move || {
+            let result = java::copy_in(&uri, &path);
+            let _ = done.send(Copied::In { request, path, uri, name, link, result });
+            ctx.request_repaint();
+        });
+        if let Err(e) = spawned {
+            log::warn!("documents: no thread for a copy: {e}");
+            self.copying.retain(|p| *p != job);
+            if let Some(request) = request {
+                self.answers.answer(request, None);
+            }
+        }
+    }
+
+    fn copy_out(&mut self, path: PathBuf, uri: String, finished: impl FnOnce(Result<(), String>) -> Copied + Send + 'static) {
+        let done = self.done_tx.clone();
+        let ctx = self.ctx.clone();
+        self.copying.push(path.clone());
+        let job = path.clone();
+        let spawned = std::thread::Builder::new().name("document out".into()).spawn(move || {
+            let result = java::copy_out(&path, &uri);
+            let _ = done.send(finished(result));
+            ctx.request_repaint();
+        });
+        if let Err(e) = spawned {
+            log::warn!("documents: no thread for a copy: {e}");
+            self.copying.retain(|p| *p != job);
+        }
+    }
+
+    /// Once a frame: take up finished copies, and copy out saves and finished exports. Returns
+    /// files to open and the status lines to show.
+    fn tick(&mut self, busy: bool, open: &mut Vec<String>, notices: &mut Vec<Notice>) {
+        while let Ok(copied) = self.done_rx.try_recv() {
+            match copied {
+                Copied::In { request, path, uri, name, link, result } => {
+                    self.copying.retain(|p| *p != path);
+                    let text = path.to_string_lossy().into_owned();
+                    match result {
+                        Ok(()) => {
+                            if link {
+                                self.links.link(&text, &uri, &name, Stamp::of(&path));
+                                self.save_links();
+                            }
+                            match request {
+                                Some(request) => self.answers.answer(request, Some(text)),
+                                None => open.push(text),
+                            }
+                        }
+                        Err(why) => {
+                            notices.push(Notice::Unreadable { name, reason: why });
+                            if let Some(request) = request {
+                                self.answers.answer(request, None);
+                            }
+                        }
+                    }
+                }
+                Copied::Saved { path, name, stamp, result } => {
+                    self.copying.retain(|p| p.as_path() != Path::new(&path));
+                    match result {
+                        Ok(()) => {
+                            self.links.copied(&path, stamp);
+                            self.save_links();
+                            log::info!("documents: {name} written to its document");
+                            // The status said where the app's own copy went: say the document's name.
+                            notices.push(Notice::Saved { name });
+                        }
+                        Err(why) => notices.push(Notice::NotWritten { name, reason: why }),
+                    }
+                }
+                Copied::Exported { path, name, result } => {
+                    self.copying.retain(|p| *p != path);
+                    match result {
+                        Ok(()) => notices.push(Notice::Saved { name }),
+                        Err(why) => notices.push(Notice::ExportFailed { name, reason: why }),
+                    }
+                    if let Some(dir) = path.parent() {
+                        let _ = std::fs::remove_dir_all(dir);
+                    }
+                }
+            }
+        }
+        let now = Instant::now();
+        if now.duration_since(self.checked) < CHECK_EVERY {
+            return;
+        }
+        self.checked = now;
+        if !busy {
+            for (link, stamp) in self.links.changed() {
+                let path = PathBuf::from(&link.path);
+                if self.copying.contains(&path) {
+                    continue;
+                }
+                let (text, name) = (link.path.clone(), link.name.clone());
+                self.copy_out(path, link.uri.clone(), move |result| Copied::Saved { path: text, name, stamp, result });
+            }
+        }
+        let mut waiting = Vec::new();
+        for mut out in std::mem::take(&mut self.outgoing) {
+            if self.copying.contains(&out.path) {
+                waiting.push(out);
+                continue;
+            }
+            match out.poll(now, Stamp::of(&out.path), busy) {
+                State::Waiting => waiting.push(out),
+                State::Written => {
+                    let (path, name) = (out.path.clone(), out.name.clone());
+                    self.copy_out(out.path.clone(), out.uri.clone(), move |result| Copied::Exported { path, name, result });
+                }
+                State::Abandoned => {
+                    log::info!("documents: nothing was written for {}; its empty document goes", out.name);
+                    java::delete_document(&out.uri);
+                    if let Some(dir) = out.path.parent() {
+                        let _ = std::fs::remove_dir_all(dir);
+                    }
+                }
+            }
+        }
+        self.outgoing = waiting;
+    }
+
+    /// Whether anything is still on its way to or from a document.
+    fn busy(&self) -> bool {
+        !self.copying.is_empty() || !self.outgoing.is_empty() || self.answers.any()
+    }
+}
+
+/// The 3D view's setup on the window's device: compiled beside the window, then adopted.
+struct GpuSetup {
+    rs: eframe::egui_wgpu::RenderState,
+    depth_bits: u8,
+    samples: u32,
+    supported: Vec<u32>,
+    job: Option<solidcraft_ui_egui::starting::Worker<solidcraft_ui_egui::WgpuBuilt>>,
+}
+
+struct Shell {
+    solve: SolveApp,
+    docs: Rc<RefCell<Documents>>,
+    keyboard: Visibility,
+    /// Text being composed on the on-screen keyboard.
+    composing: bool,
+    insets: Insets,
+    pointers: Pointers,
+    ctx: egui::Context,
+    gpu: Option<GpuSetup>,
+    /// This start's graphics, marked up once the view drew.
+    graphics: graphics::Start,
+    settings: PathBuf,
+    /// Frames painted since the view's pipelines were adopted (the second means one was shown).
+    frames_after_gpu: u32,
+    /// The settings as last written: they are written when they change.
+    written_prefs: Option<String>,
+    prefs_checked: Instant,
+    /// The first frame sets the interface scale for the screen, on a first start.
+    first_start: bool,
+    /// The app is in the background (saved for it, no frame since): the crash journal knows.
+    away: bool,
+}
+
+/// How often the settings are compared with those written (they are written when they differ).
+const PREFS_EVERY: Duration = Duration::from_secs(2);
+
+impl Shell {
+    fn new(
+        cc: &eframe::CreationContext<'_>,
+        app: AndroidApp,
+        folders: Folders,
+        crashed: Vec<solidcraft_engine::crash::Summary>,
+        graphics: graphics::Start,
+    ) -> Result<Shell, Box<dyn std::error::Error + Send + Sync>> {
+        solidcraft_engine::crash::phase("app setup");
+        java::set_wake(&cc.egui_ctx);
+        solidcraft_ui_egui::install_logic_input_guard(&cc.egui_ctx);
+        solidcraft_ui_egui::fonts::setup_bundled_fonts(&cc.egui_ctx);
+        solidcraft_ui_egui::fonts::load_system_fonts_in_background(&cc.egui_ctx);
+        solidcraft_ui_egui::fonts::add_system_font_fallback(&cc.egui_ctx);
+        let docs = Rc::new(RefCell::new(Documents::new(folders.clone(), &cc.egui_ctx)));
+        let settings = folders.settings();
+        let mut solve = SolveApp::new(Session::default(), services(&docs, &settings));
+        #[cfg(feature = "control")]
+        if let Some(requests) = crate::control::start(&cc.egui_ctx) {
+            solve = solve.with_control(requests);
+        }
+        solve.apply_off_thread = Some(solidcraft_ui_egui::dialogs::APPLY_AT_ONCE);
+        let stored = cc.storage.and_then(|s| solidcraft_ui_egui::prefs::stored(|key| s.get_string(key)));
+        if let Some(prefs) = &stored {
+            solve.load_prefs(prefs);
+        }
+        let graphics_settings = graphics::settings(&settings);
+        solve.preferences.graphics_backend = graphics::chosen(&graphics_settings).to_string();
+        solve.share_plugin_grants();
+        let saved_msaa = graphics_settings
+            .get("msaa")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|m| u32::try_from(m).ok())
+            .filter(|m| [1, 2, 4, 8].contains(m));
+        let gpu = cc.wgpu_render_state.as_ref().map(|rs| gpu_setup(&mut solve, rs, saved_msaa));
+        let _ = app;
+        let mut shell = Shell {
+            solve,
+            docs,
+            keyboard: Visibility::default(),
+            composing: false,
+            insets: Insets::default(),
+            pointers: Pointers::default(),
+            ctx: cc.egui_ctx.clone(),
+            gpu,
+            graphics,
+            settings,
+            frames_after_gpu: 0,
+            written_prefs: None,
+            prefs_checked: Instant::now(),
+            first_start: stored.is_none(),
+            away: false,
+        };
+        shell.written_prefs = Some(shell.solve.prefs());
+        shell.resume(&crashed);
+        if let Some((requested, previous)) = &shell.graphics.reverted {
+            let (requested, previous) =
+                (solidcraft_ui_egui::prefs::graphics_backend_label(requested), solidcraft_ui_egui::prefs::graphics_backend_label(previous));
+            let text = solidcraft_ui_egui::tr!(&shell.solve, "prefs.graphics_api_start_reverted", requested = &requested, previous = &previous);
+            shell.solve.set_localized_status(text, true);
+        }
+        solidcraft_engine::crash::phase("first frame");
+        Ok(shell)
+    }
+
+    /// Autosave, then what the run before left: its designs reopened, its unsaved changes
+    /// brought back (`resume`); the start page when there is nothing to reopen.
+    fn resume(&mut self, crashed: &[solidcraft_engine::crash::Summary]) {
+        let app = &mut self.solve;
+        let Some(dir) = solidcraft_engine::recovery::default_dir() else {
+            solidcraft_ui_egui::prefs::apply_new_design(app);
+            app.home.show(app.session.revision);
+            return;
+        };
+        app.reopen_guard_dir = Some(dir.clone());
+        solidcraft_ui_egui::recovery_ui::start(app, &dir, Duration::MAX);
+        solidcraft_ui_egui::prefs::set_autosave(app);
+        // Every change is copied at once: Android may end the app in the background at any time.
+        if let Some(autosave) = app.autosave.as_mut() {
+            autosave.keep_current = true;
+        }
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let this = resume::RunMarker { pid: std::process::id(), started: now };
+        let previous = resume::take_previous(&dir, this).map(|run| solidcraft_engine::recovery::Run { pid: run.pid, from: run.started, to: now });
+        // The files whose unsaved copy comes back.
+        let recovered: Vec<String> = app.recoverable.iter().filter_map(|e| e.path.clone()).collect();
+        let recorded = previous.as_ref().and_then(|run| solidcraft_engine::recovery::open_designs_of(&dir, run)).map(|open| open.files);
+        let (planned, stuck) = solidcraft_ui_egui::documents::reopen_plan(app, Some(&dir));
+        let reopen = resume::reopen(recorded, planned, &recovered, &stuck);
+        solidcraft_engine::recovery::prune_open_designs(&dir);
+        solidcraft_ui_egui::open_elsewhere::start(app);
+        for file in &reopen {
+            app.open_chosen_file(file);
+        }
+        // Every unsaved design an earlier run left comes back without asking: on Android the app
+        // being ended in the background is no crash.
+        let restored = solidcraft_ui_egui::recovery_ui::restore_all(app);
+        if reopen.is_empty() && restored == 0 {
+            solidcraft_ui_egui::prefs::apply_new_design(app);
+            if app.preferences.home_on_launch(false, false, false) {
+                app.home.show(app.session.revision);
+            }
+        }
+        if !stuck.is_empty() {
+            let names: Vec<String> =
+                stuck.iter().map(|p| Path::new(p).file_name().map_or_else(|| p.clone(), |n| n.to_string_lossy().into_owned())).collect();
+            let text = solidcraft_ui_egui::tr!(app, "android.reopen_skipped", names = &names.join(", "));
+            app.set_localized_status(text, true);
+        }
+        solidcraft_ui_egui::crash_ui::announce(app, crashed);
+    }
+
+    /// The 3D view's setup, a step a frame: the shader compile runs beside the window.
+    fn gpu_step(&mut self) {
+        use solidcraft_ui_egui::starting::{Poll, Worker};
+        let Some(gpu) = self.gpu.as_mut() else { return };
+        let Some(job) = &gpu.job else {
+            let rs = gpu.rs.clone();
+            let (depth_bits, samples, gpu_meshing) = (gpu.depth_bits, gpu.samples, !self.solve.cpu_meshing);
+            solidcraft_engine::crash::phase("viewport pipelines (shader compile)");
+            solidcraft_engine::capture::coming(true);
+            self.solve.viewport.gpu_preparing = true;
+            let build = move || {
+                let built = SolveApp::build_wgpu_split(&rs, depth_bits, STENCIL_BITS, samples, gpu_meshing);
+                solidcraft_ui_egui::gpu::install_picture_renderer(&rs);
+                built
+            };
+            match Worker::spawn("viewport pipelines", self.ctx.clone(), build) {
+                Ok(job) => gpu.job = Some(job),
+                Err(e) => log::warn!("viewport pipelines: no thread for them: {e}"),
+            }
+            return;
+        };
+        match job.poll() {
+            Poll::Running => return,
+            Poll::Done(built) => {
+                self.solve.adopt_wgpu(&gpu.rs, built);
+                self.solve.msaa_supported = gpu.supported.clone();
+                solidcraft_ui_egui::prefs::check_msaa(&mut self.solve, gpu.samples);
+                let info = gpu.rs.adapter.get_info();
+                solidcraft_engine::crash::set_environment(&format!(
+                    "Renderer: {:?} {} ({:?}, driver {} {}), MSAA {}x",
+                    info.backend,
+                    info.name,
+                    info.device_type,
+                    info.driver,
+                    info.driver_info,
+                    self.solve.viewport.gpu.map_or(gpu.samples, |g| g.samples)
+                ));
+                self.frames_after_gpu = 1;
+            }
+            Poll::Failed => {
+                self.solve.gpu_unavailable();
+                solidcraft_engine::capture::coming(false);
+            }
+        }
+        solidcraft_engine::crash::phase(solidcraft_engine::crash::RUNNING);
+        self.gpu = None;
+    }
+
+    /// The events the Activity queued: documents, typing, insets.
+    fn platform_events(&mut self, raw: &mut egui::RawInput, modifiers: egui::Modifiers) {
+        let mut notices = Vec::new();
+        let mut open = Vec::new();
+        for event in java::take_events() {
+            let kind = event.get("kind").and_then(serde_json::Value::as_str).map(str::to_string);
+            match kind.as_deref() {
+                Some("insets") => match serde_json::from_value::<Insets>(event) {
+                    Ok(insets) => {
+                        if self.insets.keyboard_up() && !insets.keyboard_up() {
+                            self.keyboard.closed();
+                        }
+                        self.insets = insets;
+                    }
+                    Err(e) => log::warn!("Android: insets that don't read: {e}"),
+                },
+                Some("typed") => match event.get("typed").cloned().map(serde_json::from_value::<Typed>) {
+                    Some(Ok(typed)) => raw.events.extend(keyboard::events(typed, modifiers, &mut self.composing)),
+                    _ => log::warn!("Android: typing that doesn't read"),
+                },
+                Some("picked") => {
+                    let request = event.get("request").and_then(serde_json::Value::as_u64).and_then(|r| u32::try_from(r).ok());
+                    let text = |key: &str| event.get(key).and_then(serde_json::Value::as_str).map(str::to_string);
+                    if let Some(request) = request {
+                        self.docs.borrow_mut().picked(request, text("uri"), text("name"), &mut notices);
+                    }
+                }
+                Some("opened") => {
+                    let text = |key: &str| event.get(key).and_then(serde_json::Value::as_str).unwrap_or_default().to_string();
+                    let writable = event.get("writable").and_then(serde_json::Value::as_bool).unwrap_or(false);
+                    if !text("uri").is_empty() {
+                        self.docs.borrow_mut().opened(text("uri"), text("name"), writable);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let busy = self.solve.file_picker_busy();
+        self.docs.borrow_mut().tick(busy, &mut open, &mut notices);
+        for file in open {
+            log::info!("Android: opening {file}, which another app handed over");
+            self.solve.open_chosen_file(&file);
+        }
+        for notice in notices {
+            notice.show(&mut self.solve);
+        }
+    }
+
+    /// The settings, written when they changed (eframe's own save comes when the app goes into
+    /// the background).
+    fn write_prefs(&mut self, storage: &mut dyn eframe::Storage, force: bool) {
+        if !force && self.prefs_checked.elapsed() < PREFS_EVERY {
+            return;
+        }
+        self.prefs_checked = Instant::now();
+        let Ok(prefs) = self.solve.try_prefs() else { return };
+        if self.written_prefs.as_deref() == Some(prefs.as_str()) && !force {
+            return;
+        }
+        storage.set_string(solidcraft_ui_egui::prefs::STORAGE_KEY, prefs.clone());
+        storage.flush();
+        self.written_prefs = Some(prefs);
+    }
+
+    /// A first start's settings for a touch screen, kept as any other setting once chosen: the
+    /// interface scale (the desktop's layout wants about 1000 points across, and a finger bigger
+    /// controls than a mouse), and fingers that move the view (one orbits, two pan and pinch to
+    /// zoom), as a tablet's other apps do. A pen's taps and Pencil mode stay as everywhere: the
+    /// first pen offers Pencil mode (`pen_offer`).
+    fn on_first_start(&mut self, ctx: &egui::Context) {
+        if !std::mem::take(&mut self.first_start) {
+            return;
+        }
+        self.solve.preferences.touchscreen_navigation = true;
+        let screen = ctx.content_rect().size() * ctx.zoom_factor();
+        let across = screen.x.max(screen.y);
+        if across.is_finite() && across > 0.0 {
+            let scale = (across / 1000.0).clamp(1.0, 1.25);
+            self.solve.preferences.ui_scale = (scale * 20.0).round() / 20.0;
+            log::info!("Android: interface scale {} for a screen {across:.0} points across", self.solve.preferences.ui_scale);
+        }
+    }
+
+    /// The safe area as egui takes it, and the strips outside it painted as the app bar is.
+    fn paint_outside_content(&self, ui: &egui::Ui) {
+        let screen = ui.ctx().content_rect().expand2(egui::vec2(0.0, 0.0));
+        let full = ui.max_rect();
+        let color = solidcraft_theme::Tokens::get().app_bar;
+        let painter = ui.painter();
+        for strip in [
+            egui::Rect::from_min_max(full.min, egui::pos2(full.max.x, screen.min.y)),
+            egui::Rect::from_min_max(egui::pos2(full.min.x, screen.max.y), full.max),
+            egui::Rect::from_min_max(egui::pos2(full.min.x, screen.min.y), egui::pos2(screen.min.x, screen.max.y)),
+            egui::Rect::from_min_max(egui::pos2(screen.max.x, screen.min.y), egui::pos2(full.max.x, screen.max.y)),
+        ] {
+            if strip.is_positive() {
+                painter.rect_filled(strip, 0.0, color);
+            }
+        }
+    }
+
+    /// The on-screen keyboard follows the app's request for text input, and copied text goes to
+    /// the system clipboard.
+    fn after_frame(&mut self, ctx: &egui::Context) {
+        let field = ctx.output(|o| o.ime.as_ref().map(|ime| ime.rect));
+        let (taps, now) = ctx.input(|i| (keyboard::taps(&i.events), i.time));
+        if let Some(show) = self.keyboard.frame(field, &taps, now) {
+            java::show_keyboard(show);
+        }
+        if self.keyboard.going(field) {
+            ctx.request_repaint_after(Duration::from_secs_f64(keyboard::GAP));
+        }
+        let copied: Vec<String> = ctx.output(|o| {
+            o.commands.iter().filter_map(|c| if let egui::OutputCommand::CopyText(text) = c { Some(text.clone()) } else { None }).collect()
+        });
+        if let Some(text) = copied.last().filter(|t| !t.is_empty()) {
+            java::set_clipboard(text);
+        }
+    }
+}
+
+/// The host services: the system's document pickers ([`Documents`]) and the graphics settings.
+fn services(docs: &Rc<RefCell<Documents>>, settings: &Path) -> Services {
+    let (open, save) = (docs.clone(), docs.clone());
+    Services {
+        pick_open: Some(Box::new(move |filters: &[OpenFilter]| open.borrow_mut().pick_open(filters))),
+        pick_save: Some(Box::new(move |name: &str, exts: &[&str]| save.borrow_mut().pick_save(name, exts))),
+        graphics_path: Some(settings.join("graphics.json").to_string_lossy().into_owned()),
+        ..Default::default()
+    }
+}
+
+/// The window device's setup for the 3D view: the API for Preferences, the depth format and the
+/// scene's sample count.
+fn gpu_setup(app: &mut SolveApp, rs: &eframe::egui_wgpu::RenderState, saved: Option<u32>) -> GpuSetup {
+    solidcraft_ui_egui::gpu::log_window_errors(rs);
+    solidcraft_ui_egui::gpu::watch_window(rs, 1);
+    let info = rs.adapter.get_info();
+    log::info!("graphics: {:?} on {} ({:?}, driver {} {})", info.backend, info.name, info.device_type, info.driver, info.driver_info);
+    app.services.graphics_backend = match info.backend {
+        wgpu::Backend::Vulkan => Some("vulkan"),
+        wgpu::Backend::Gl => Some("gl"),
+        _ => None,
+    };
+    app.services.graphics_adapters = vec![(info.name.clone(), format!("{} ({:?}, {:?})", info.name, info.device_type, info.backend))];
+    let float_depth = rs.device.features().contains(solidcraft_viewport_gpu::FLOAT_DEPTH_STENCIL);
+    let depth_bits = if float_depth { FLOAT_DEPTH_BITS } else { DEPTH_BITS };
+    let depth = eframe::egui_wgpu::depth_format_from_bits(depth_bits, STENCIL_BITS);
+    let supported = solidcraft_ui_egui::gpu::supported_msaa_samples(&rs.adapter, &rs.device, rs.target_format, depth);
+    let chosen = saved.unwrap_or(app.preferences.msaa);
+    let samples = solidcraft_ui_egui::gpu::scene_samples(info.backend, chosen, &supported);
+    let supported = solidcraft_ui_egui::gpu::scene_sample_choices(info.backend, supported);
+    GpuSetup { rs: rs.clone(), depth_bits, samples, supported, job: None }
+}
+
+impl eframe::App for Shell {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // eframe runs no frame without the window: this is the app back from the background.
+        if std::mem::take(&mut self.away) {
+            solidcraft_engine::crash::background(false);
+        }
+        self.solve.session.crash_journal = solidcraft_engine::crash::enabled();
+        self.gpu_step();
+        self.solve.logic(ctx);
+        if self.solve.ready_to_quit() {
+            java::quit();
+        } else if self.solve.quit_requested {
+            ctx.request_repaint_after(Duration::from_millis(16));
+        }
+        if self.docs.borrow().busy() {
+            ctx.request_repaint_after(CHECK_EVERY);
+        }
+    }
+
+    fn repaint_on_window_event(&mut self, event: &winit::event::WindowEvent) -> Option<bool> {
+        self.pointers.note(event, self.ctx.pixels_per_point());
+        None
+    }
+
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        let modifiers = ctx.input(|i| i.modifiers);
+        self.platform_events(raw, modifiers);
+        let ppp = ctx.pixels_per_point();
+        let height = raw.screen_rect.map_or(0.0, |r| r.height() * ppp);
+        raw.safe_area_insets = Some(self.insets.safe_area(ppp, height));
+        for event in &mut raw.events {
+            // The system's Back is Escape: it closes the menu, dialog or tool that is open, as
+            // Escape does, and does nothing when nothing is (the app stays where it is).
+            if let egui::Event::Key { key, .. } = event
+                && *key == egui::Key::BrowserBack
+            {
+                *key = egui::Key::Escape;
+            }
+        }
+        // Paste (Ctrl+V on a keyboard) reads the system clipboard; egui's own is the app's alone.
+        let pasting =
+            raw.events.iter().any(|e| matches!(e, egui::Event::Key { key: egui::Key::V, pressed: true, modifiers, .. } if modifiers.command));
+        if pasting && let Some(text) = java::clipboard() {
+            raw.events.retain(|e| !matches!(e, egui::Event::Paste(_)));
+            raw.events.push(egui::Event::Paste(text));
+        }
+        solidcraft_ui_egui::window_chrome::collapse_pointer_motion(ctx, raw);
+        solidcraft_ui_egui::window_chrome::release_stale_input(ctx, raw);
+        self.solve.raw_input_hook_with_input(ctx, raw, self.pointers.take());
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.on_first_start(&ctx);
+        self.paint_outside_content(ui);
+        let content = ctx.content_rect();
+        ui.scope_builder(egui::UiBuilder::new().max_rect(content), |ui| self.solve.ui(ui));
+        self.solve.retain_view_pictures(frame.wgpu_render_state());
+        self.after_frame(&ctx);
+        if self.frames_after_gpu > 0 && ctx.current_pass_index() == 0 {
+            self.frames_after_gpu += 1;
+            if self.frames_after_gpu == 3 && !self.graphics.record.up {
+                graphics::came_up(&self.settings, &mut self.graphics);
+                log::info!("graphics: the view is up on {}", self.graphics.record.tried);
+            }
+        }
+        if let Some(storage) = frame.storage_mut() {
+            self.write_prefs(storage, false);
+        }
+    }
+
+    /// Settings are written when they change ([`Shell::write_prefs`]): eframe's own save is the
+    /// one when the app goes into the background, below, which waits for a save under way.
+    fn auto_save_interval(&self) -> Duration {
+        Duration::from_secs(24 * 60 * 60)
+    }
+
+    /// The app is going into the background (its window is gone): everything is written now,
+    /// since Android may end it there without another word.
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        let app = &mut self.solve;
+        solidcraft_ui_egui::save_job::tick(app, true);
+        if let Some(autosave) = app.autosave.as_mut()
+            && let Err(e) = autosave.save(&app.session)
+        {
+            log::warn!("recovery: the open design was not kept: {e}");
+        }
+        solidcraft_ui_egui::documents::remember_open_designs(app);
+        self.write_prefs(storage, true);
+        // Android ends apps in the background without notice: that is no crash to report.
+        solidcraft_engine::crash::background(true);
+        self.away = true;
+        log::info!("Android: state saved for the background ({} thread-local keys in use)", crate::tls_keys::in_use());
+        log::logger().flush();
+    }
+
+    fn on_exit(&mut self) {
+        let app = &mut self.solve;
+        solidcraft_ui_egui::save_job::tick(app, true);
+        if !solidcraft_engine::capture::close(Duration::from_secs(3)) {
+            log::warn!("a picture was still being drawn as the app closed");
+        }
+        for design in solidcraft_ui_egui::recovery_ui::close(app) {
+            log::error!("recovery: unsaved changes not kept: {design}");
+        }
+        solidcraft_ui_egui::render_workspace::close(app);
+        solidcraft_ui_egui::open_elsewhere::close(app);
+        solidcraft_engine::crash::end_session();
+    }
+}

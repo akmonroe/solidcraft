@@ -1,0 +1,82 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SolidCraft for Android (docs/android.md). scripts/android/build-apk.sh fills in the
+     @VERSION_CODE@, @VERSION_NAME@, @PACKAGE@ and @PERMISSIONS@ placeholders (a test build's
+     control channel needs the network permission for its loopback port; the app itself asks for
+     none); the SDK levels are passed to aapt2. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="@PACKAGE@"
+    android:versionCode="@VERSION_CODE@"
+    android:versionName="@VERSION_NAME@"
+    android:installLocation="auto">
+
+    <!-- OpenGL ES 3 is the fallback renderer; Vulkan is used where the device has it. -->
+    <uses-feature android:glEsVersion="0x00030000" android:required="true" />
+    <uses-feature android:name="android.hardware.vulkan.version" android:version="0x400003" android:required="false" />
+    <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
+    <uses-feature android:name="android.hardware.touchscreen.multitouch" android:required="false" />
+    @PERMISSIONS@
+
+    <application
+        android:label="SolidCraft"
+        android:icon="@mipmap/ic_launcher"
+        android:hasCode="true"
+        android:extractNativeLibs="true"
+        android:allowBackup="false"
+        android:appCategory="productivity"
+        android:resizeableActivity="true"
+        android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+
+        <!-- The Activity handles every configuration change itself (rotation, a keyboard, split
+             screen, DeX): the app's event loop cannot start again in the same process, so the
+             Activity must never be recreated. -->
+        <activity
+            android:name=".SolidCraftActivity"
+            android:exported="true"
+            android:launchMode="singleTask"
+            android:screenOrientation="fullUser"
+            android:windowSoftInputMode="adjustNothing|stateHidden"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|density|fontScale|fontWeightAdjustment|uiMode|locale|layoutDirection|touchscreen|colorMode|mcc|mnc|grammaticalGender">
+            <meta-data android:name="android.app.lib_name" android:value="solidcraft_android" />
+
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+
+            <!-- "Open with": file managers offer the app for the files it reads. Android matches a
+                 type, rarely a name, and most CAD files travel as application/octet-stream. -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <action android:name="android.intent.action.EDIT" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="content" />
+                <data android:scheme="file" />
+                <data android:mimeType="application/octet-stream" />
+                <data android:mimeType="application/x-solidcraft" />
+                <data android:mimeType="model/step" />
+                <data android:mimeType="application/step" />
+                <data android:mimeType="application/x-step" />
+                <data android:mimeType="model/stl" />
+                <data android:mimeType="application/sla" />
+                <data android:mimeType="model/iges" />
+                <data android:mimeType="model/obj" />
+                <data android:mimeType="model/3mf" />
+                <data android:mimeType="model/gltf-binary" />
+                <data android:mimeType="model/gltf+json" />
+                <data android:mimeType="image/vnd.dxf" />
+                <data android:mimeType="application/dxf" />
+            </intent-filter>
+
+            <!-- "Share" from another app: the shared document opens. -->
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="application/octet-stream" />
+                <data android:mimeType="model/*" />
+                <data android:mimeType="application/step" />
+                <data android:mimeType="application/sla" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

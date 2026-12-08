@@ -1,0 +1,50 @@
+{
+  "en": {
+    "android.document_not_written": "{name} is saved in SolidCraft, but its document could not be updated: {reason}",
+    "android.document_unreadable": "{name} could not be opened: {reason}",
+    "android.export_not_written": "{name} could not be saved: {reason}",
+    "android.reopen_skipped": "SolidCraft stopped while reopening {names} last time, so they were not reopened. Open them yourself if you need them."
+  },
+  "ar": {
+    "android.document_not_written": "تم حفظ {name} في SolidCraft، لكن تعذّر تحديث مستنده: {reason}",
+    "android.document_unreadable": "تعذّر فتح {name}: {reason}",
+    "android.export_not_written": "تعذّر حفظ {name}: {reason}",
+    "android.reopen_skipped": "توقف SolidCraft في المرة السابقة أثناء إعادة فتح {names}، لذلك لم تُفتح من جديد. افتحها بنفسك إذا كنت تحتاج إليها."
+  },
+  "de": {
+    "android.document_not_written": "{name} ist in SolidCraft gespeichert, aber das Dokument konnte nicht aktualisiert werden: {reason}",
+    "android.document_unreadable": "{name} konnte nicht geöffnet werden: {reason}",
+    "android.export_not_written": "{name} konnte nicht gespeichert werden: {reason}",
+    "android.reopen_skipped": "SolidCraft wurde beim letzten Mal beim erneuten Öffnen von {names} beendet, daher wurden sie nicht wieder geöffnet. Öffnen Sie sie selbst, wenn Sie sie brauchen."
+  },
+  "he": {
+    "android.document_not_written": "{name} נשמר ב-SolidCraft, אך לא ניתן היה לעדכן את המסמך שלו: {reason}",
+    "android.document_unreadable": "לא ניתן היה לפתוח את {name}: {reason}",
+    "android.export_not_written": "לא ניתן היה לשמור את {name}: {reason}",
+    "android.reopen_skipped": "SolidCraft נעצר בפעם הקודמת בזמן פתיחה מחדש של {names}, ולכן הם לא נפתחו מחדש. פתחו אותם בעצמכם אם אתם צריכים אותם."
+  },
+  "ja": {
+    "android.document_not_written": "{name} は SolidCraft に保存されましたが、元のドキュメントを更新できませんでした: {reason}",
+    "android.document_unreadable": "{name} を開けませんでした: {reason}",
+    "android.export_not_written": "{name} を保存できませんでした: {reason}",
+    "android.reopen_skipped": "前回 {names} を開き直している途中で SolidCraft が停止したため、今回は開き直していません。必要な場合はご自身で開いてください。"
+  },
+  "ko": {
+    "android.document_not_written": "{name}은(는) SolidCraft에 저장되었지만 원본 문서를 업데이트하지 못했습니다: {reason}",
+    "android.document_unreadable": "{name}을(를) 열 수 없습니다: {reason}",
+    "android.export_not_written": "{name}을(를) 저장할 수 없습니다: {reason}",
+    "android.reopen_skipped": "지난번에 {names}을(를) 다시 여는 중에 SolidCraft가 멈췄으므로 이번에는 다시 열지 않았습니다. 필요하면 직접 여세요."
+  },
+  "vi": {
+    "android.document_not_written": "{name} đã được lưu trong SolidCraft, nhưng không thể cập nhật tài liệu của nó: {reason}",
+    "android.document_unreadable": "Không thể mở {name}: {reason}",
+    "android.export_not_written": "Không thể lưu {name}: {reason}",
+    "android.reopen_skipped": "Lần trước SolidCraft đã dừng khi đang mở lại {names}, nên lần này chúng không được mở lại. Hãy tự mở chúng nếu bạn cần."
+  },
+  "zh": {
+    "android.document_not_written": "{name} 已保存在 SolidCraft 中，但无法更新其文档：{reason}",
+    "android.document_unreadable": "无法打开 {name}：{reason}",
+    "android.export_not_written": "无法保存 {name}：{reason}",
+    "android.reopen_skipped": "上次重新打开 {names} 时 SolidCraft 停止了运行，因此这次没有重新打开它们。如有需要，请自行打开。"
+  }
+}

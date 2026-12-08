@@ -1,0 +1,79 @@
+[package]
+name = "solidcraft-android"
+description = "SolidCraft for Android: the shared egui UI in a NativeActivity (docs/android.md)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# The Activity loads this library by name (AndroidManifest.xml's `android.app.lib_name`). On other
+# systems the crate builds as an ordinary library, so its platform-neutral parts (the keyboard's
+# events, the screen insets, the document hand-off, the resume plan) are tested on the host.
+[lib]
+name = "solidcraft_android"
+crate-type = ["cdylib"]
+
+[features]
+default = ["mesh-convert", "cadir", "solidcore"]
+# solidcore, the kernel we ship (crates/kernel's `solidcore`).
+solidcore = ["solidcraft-engine/solidcore"]
+# Convert Mesh's Standard method and its Repair option, which still need solidcore.
+mesh-convert = ["solidcraft-engine/mesh-convert"]
+# FreeCAD, Rhino, OpenUSD and IGES bodies as exact shapes (RFC 0021).
+cadir = ["solidcraft-engine/cadir"]
+# The control channel on a loopback port, for test builds driven over `adb forward`
+# (`scripts/android/build-apk.sh --test`, src/control.rs). Never in a build that ships.
+control = ["dep:solidcraft-control"]
+
+# The workspace lints, except unsafe_code: denied, not forbidden, so that src/java.rs (the JNI
+# entry point the Activity calls), src/logcat.rs (logcat's C function), src/tls_keys.rs (the
+# pthread key functions the library uses in place of bionic's) and the `android_main` export can
+# allow it: none has a safe API. Keep the rest in sync with [workspace.lints].
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+too_many_arguments = "allow"
+type_complexity = "allow"
+neg_cmp_op_on_partial_ord = "allow"
+print_stderr = "deny"
+
+[dependencies]
+egui = { workspace = true }
+log = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+# The C library's pthread key functions and allocator (src/tls_keys.rs, tested on Linux hosts).
+# Already in the tree.
+[target.'cfg(any(target_os = "android", target_os = "linux"))'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "android")'.dependencies]
+solidcraft-engine = { workspace = true }
+solidcraft-ui-egui = { workspace = true }
+# SolidCraft's look (icons, glyphs, built-in themes), installed at startup.
+solidcraft-look = { workspace = true }
+# What `solidcraft_ui_egui::tr!` expands to: the message catalogs.
+solidcraft-ui-text = { workspace = true }
+# The app bar's colour for the strips under the system bars.
+solidcraft-theme = { workspace = true }
+# Text fields' context menu reads the system clipboard through the host (`set_clipboard_reader`).
+solidcraft-ui-kit = { workspace = true }
+# The window device's request (`window_device_request`).
+solidcraft-viewport-gpu = { workspace = true }
+# The control server (src/control.rs, test builds only).
+solidcraft-control = { workspace = true, optional = true }
+# No `clipboard` (arboard has no Android backend; src/java.rs reads and writes the system
+# clipboard) and no `accesskit` (eframe offers it on Android with GameActivity only).
+eframe = { workspace = true, features = ["default_fonts", "wgpu", "links", "android-native-activity"] }
+# The `AndroidApp` handle for `eframe::NativeOptions::android_app`: winit's re-export of
+# android-activity, so the glue version is the one winit itself uses.
+winit = { version = "0.30", default-features = false, features = ["android-native-activity"] }
+# Calls into the Activity (src/java.rs): the same version android-activity uses, whose JavaVM
+# it has already set up when `android_main` starts. Already in the tree.
+jni = "0.22"
+# `__android_log_write` for logcat (src/logcat.rs). Already in the tree through android-activity.
+ndk-sys = "0.6"

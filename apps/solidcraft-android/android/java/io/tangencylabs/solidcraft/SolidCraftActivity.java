@@ -1,0 +1,678 @@
+package io.tangencylabs.solidcraft;
+
+import android.app.NativeActivity;
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.content.ContentResolver;
+import android.content.Context;
+import android.content.Intent;
+import android.database.Cursor;
+import android.graphics.Color;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Process;
+import android.provider.DocumentsContract;
+import android.provider.OpenableColumns;
+import android.system.Os;
+import android.text.InputType;
+import android.util.Log;
+import android.view.KeyEvent;
+import android.view.View;
+import android.view.ViewGroup;
+import android.view.Window;
+import android.view.WindowInsets;
+import android.view.WindowInsetsController;
+import android.view.WindowManager;
+import android.view.inputmethod.BaseInputConnection;
+import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputConnection;
+import android.view.inputmethod.InputMethodManager;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
+
+/**
+ * SolidCraft's one Activity: Android's {@link NativeActivity}, which runs the Rust app
+ * ({@code libsolidcraft_android.so}, {@code android_main}), plus what Android only offers in Java.
+ *
+ * <p>Everything this class hears for the app (a picked document, a document opened from another
+ * app, typed text, the screen insets) goes into one queue of JSON events, which the Rust side takes
+ * once a frame ({@link #takeEvents}); {@link #nativeWake} asks it for a frame when one arrives.
+ * The Rust side calls the static methods below; any that touch the user interface run on the main
+ * thread.
+ */
+public final class SolidCraftActivity extends NativeActivity {
+    private static final String TAG = "SolidCraft";
+
+    static {
+        // NativeActivity loads the library itself, through a loader Java's native-method lookup
+        // doesn't search: loaded here first (the same file, so the same library), it finds
+        // nativeWake. Nothing in the library runs before onCreate.
+        System.loadLibrary("solidcraft_android");
+    }
+
+    /** Rust's (src/java.rs): asks the app for a frame, so a queued event is read at once. */
+    private static native void nativeWake();
+
+    private static final Object LOCK = new Object();
+    /** The events not yet taken; guarded by {@link #LOCK}. */
+    private static JSONArray events = new JSONArray();
+    /** At most this many events wait; a flood beyond it is dropped. */
+    private static final int MAX_EVENTS = 4096;
+
+    /** The running Activity, for the Rust side's calls; null once it is destroyed. */
+    private static volatile SolidCraftActivity current;
+    /** The application, for document copies that outlive an Activity. */
+    private static volatile Context application;
+
+    private TextInput input;
+    private boolean keyboardWanted;
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        application = getApplicationContext();
+        prepareEnvironment();
+        // Loads the library and starts android_main on a thread of its own.
+        super.onCreate(savedInstanceState);
+        current = this;
+        drawEdgeToEdge();
+        input = new TextInput(this);
+        addContentView(input, new ViewGroup.LayoutParams(1, 1));
+        View decor = getWindow().getDecorView();
+        decor.setOnApplyWindowInsetsListener((view, insets) -> {
+            postInsets(insets);
+            return view.onApplyWindowInsets(insets);
+        });
+        decor.requestApplyInsets();
+        opened(getIntent());
+    }
+
+    /**
+     * Points the environment at the app's own storage before the library starts: every folder
+     * the engine resolves (settings, recovery, crash reports, the log, temporary files) is found
+     * through it. {@code RUST_MIN_STACK} gives the threads Rust starts, {@code android_main}
+     * among them, the 8 MiB stack a desktop's main thread has, where the geometry kernel's
+     * deepest recursion runs (Rust's own default is 2 MiB).
+     */
+    private void prepareEnvironment() {
+        File files = getFilesDir();
+        File cache = getCacheDir();
+        try {
+            Os.setenv("HOME", files.getAbsolutePath(), true);
+            Os.setenv("TMPDIR", cache.getAbsolutePath(), true);
+            Os.setenv("XDG_CONFIG_HOME", new File(files, ".config").getAbsolutePath(), true);
+            Os.setenv("XDG_DATA_HOME", new File(files, ".local/share").getAbsolutePath(), true);
+            Os.setenv("XDG_CACHE_HOME", cache.getAbsolutePath(), true);
+            Os.setenv("RUST_MIN_STACK", "8388608", false);
+            Os.setenv("RUST_BACKTRACE", "1", false);
+            // A test build's control channel (src/control.rs) listens only when started with a
+            // token; a build without it has no listener, whatever the Activity is started with.
+            Intent intent = getIntent();
+            String token = intent == null ? null : intent.getStringExtra("control_token");
+            if (token != null) {
+                Os.setenv("SOLIDCRAFT_CONTROL_TOKEN", token, true);
+                Os.setenv("SOLIDCRAFT_CONTROL_PORT", Integer.toString(intent.getIntExtra("control_port", 7878)), true);
+            }
+        } catch (Exception e) {
+            Log.e(TAG, "the environment could not be set", e);
+        }
+    }
+
+    /**
+     * The app draws behind the system bars and lays itself out inside the insets it is told
+     * ({@link #postInsets}); the status bar is hidden until swiped in, the navigation bar stays.
+     * Before Android 11 the same is asked with the older flags.
+     */
+    @SuppressWarnings("deprecation")
+    private void drawEdgeToEdge() {
+        Window window = getWindow();
+        window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING
+                | WindowManager.LayoutParams.SOFT_INPUT_STATE_HIDDEN);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            window.getAttributes().layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            window.setDecorFitsSystemWindows(false);
+            WindowInsetsController controller = window.getInsetsController();
+            if (controller != null) {
+                controller.hide(WindowInsets.Type.statusBars());
+                controller.setSystemBarsBehavior(WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+            }
+        } else {
+            window.getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                    | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                    | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                    | View.SYSTEM_UI_FLAG_FULLSCREEN
+                    | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
+        }
+        window.setNavigationBarColor(Color.TRANSPARENT);
+        window.setStatusBarColor(Color.TRANSPARENT);
+    }
+
+    @SuppressWarnings("deprecation")
+    private void postInsets(WindowInsets insets) {
+        int left, top, right, bottom, keyboard;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            android.graphics.Insets bars = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+            android.graphics.Insets ime = insets.getInsets(WindowInsets.Type.ime());
+            left = bars.left;
+            top = bars.top;
+            right = bars.right;
+            bottom = bars.bottom;
+            keyboard = insets.isVisible(WindowInsets.Type.ime()) ? ime.bottom : 0;
+        } else {
+            left = insets.getSystemWindowInsetLeft();
+            top = insets.getSystemWindowInsetTop();
+            right = insets.getSystemWindowInsetRight();
+            bottom = insets.getStableInsetBottom();
+            int all = insets.getSystemWindowInsetBottom();
+            keyboard = all > bottom ? all : 0;
+        }
+        try {
+            JSONObject event = new JSONObject();
+            event.put("kind", "insets");
+            event.put("left", left);
+            event.put("top", top);
+            event.put("right", right);
+            event.put("bottom", bottom);
+            event.put("keyboard", keyboard);
+            post(event);
+        } catch (JSONException e) {
+            Log.e(TAG, "insets", e);
+        }
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        opened(intent);
+    }
+
+    /** A document another app handed over ("Open with", a share): the app copies it in and opens it. */
+    @SuppressWarnings("deprecation")
+    private void opened(Intent intent) {
+        if (intent == null) {
+            return;
+        }
+        String action = intent.getAction();
+        Uri uri = null;
+        if (Intent.ACTION_VIEW.equals(action) || Intent.ACTION_EDIT.equals(action)) {
+            uri = intent.getData();
+        } else if (Intent.ACTION_SEND.equals(action)) {
+            Object stream = intent.getParcelableExtra(Intent.EXTRA_STREAM);
+            uri = stream instanceof Uri ? (Uri) stream : null;
+        }
+        if (uri == null) {
+            return;
+        }
+        boolean writable = (intent.getFlags() & Intent.FLAG_GRANT_WRITE_URI_PERMISSION) != 0;
+        keepAccess(uri, intent.getFlags());
+        try {
+            JSONObject event = new JSONObject();
+            event.put("kind", "opened");
+            event.put("uri", uri.toString());
+            event.put("name", displayName(uri));
+            event.put("writable", writable);
+            post(event);
+        } catch (JSONException e) {
+            Log.e(TAG, "opened", e);
+        }
+        // Handled once: a configuration change must not open it again.
+        intent.setAction(null);
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        Uri uri = resultCode == RESULT_OK && data != null ? data.getData() : null;
+        if (uri != null) {
+            keepAccess(uri, data.getFlags());
+        }
+        try {
+            JSONObject event = new JSONObject();
+            event.put("kind", "picked");
+            event.put("request", requestCode);
+            event.put("uri", uri == null ? JSONObject.NULL : uri.toString());
+            event.put("name", uri == null ? JSONObject.NULL : displayName(uri));
+            post(event);
+        } catch (JSONException e) {
+            Log.e(TAG, "picked", e);
+        }
+    }
+
+    /** Keep the access a picker granted after the app restarts, where the provider allows it. */
+    private void keepAccess(Uri uri, int flags) {
+        int access = flags & (Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+        if ((flags & Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION) == 0 || access == 0) {
+            return;
+        }
+        try {
+            getContentResolver().takePersistableUriPermission(uri, access);
+        } catch (Exception e) {
+            Log.w(TAG, "the access to " + uri + " lasts until the app restarts: " + e);
+        }
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (hasFocus && keyboardWanted) {
+            showKeyboardNow(true);
+        }
+    }
+
+    @Override
+    protected void onDestroy() {
+        current = null;
+        super.onDestroy();
+        // The library's event loop cannot start again in this process: a new Activity starts in a
+        // new one. android_main has returned by now (its state is saved), and normally the
+        // process has already ended with it.
+        Process.killProcess(Process.myPid());
+    }
+
+    // ---- The event queue ------------------------------------------------------------------------
+
+    private static void post(JSONObject event) {
+        synchronized (LOCK) {
+            if (events.length() >= MAX_EVENTS) {
+                return;
+            }
+            events.put(event);
+        }
+        wake();
+    }
+
+    private static void wake() {
+        try {
+            nativeWake();
+        } catch (UnsatisfiedLinkError e) {
+            // The library is not loaded yet: it reads the queue once it starts.
+        }
+    }
+
+    /** The events since the last call, as a JSON array. Called by the Rust side once a frame. */
+    public static String takeEvents() {
+        synchronized (LOCK) {
+            if (events.length() == 0) {
+                return "[]";
+            }
+            String all = events.toString();
+            events = new JSONArray();
+            return all;
+        }
+    }
+
+    // ---- The on-screen keyboard -------------------------------------------------------------------
+
+    /** Show or hide the on-screen keyboard for the field that has the focus in the app. */
+    public static void showKeyboard(boolean show) {
+        SolidCraftActivity activity = current;
+        if (activity == null) {
+            return;
+        }
+        activity.runOnUiThread(() -> {
+            activity.keyboardWanted = show;
+            activity.showKeyboardNow(show);
+        });
+    }
+
+    private void showKeyboardNow(boolean show) {
+        InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
+        if (imm == null || input == null) {
+            return;
+        }
+        if (show) {
+            input.composing = false;
+            input.requestFocus();
+            imm.restartInput(input);
+            imm.showSoftInput(input, 0);
+        } else {
+            imm.hideSoftInputFromWindow(input.getWindowToken(), 0);
+            input.clearFocus();
+        }
+    }
+
+    private static void typed(String kind, String field, String value) {
+        try {
+            JSONObject event = new JSONObject();
+            event.put("kind", "typed");
+            JSONObject typed = new JSONObject();
+            typed.put("kind", kind);
+            typed.put(field, value);
+            event.put("typed", typed);
+            post(event);
+        } catch (JSONException e) {
+            Log.e(TAG, "typed", e);
+        }
+    }
+
+    /**
+     * The view the on-screen keyboard types into. It holds no text itself: everything typed goes
+     * to the app's field, which shows it, so the keyboard is told the field is empty, and it sends
+     * its deletions as keys. A field of numbers and expressions wants no predictions, no
+     * corrections and no full-screen editor.
+     */
+    private static final class TextInput extends View {
+        boolean composing;
+
+        TextInput(Context context) {
+            super(context);
+            setFocusable(true);
+            setFocusableInTouchMode(true);
+        }
+
+        @Override
+        public boolean onCheckIsTextEditor() {
+            return true;
+        }
+
+        @Override
+        public InputConnection onCreateInputConnection(EditorInfo info) {
+            info.inputType = InputType.TYPE_CLASS_TEXT
+                    | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+                    | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS;
+            info.imeOptions = EditorInfo.IME_ACTION_DONE
+                    | EditorInfo.IME_FLAG_NO_EXTRACT_UI
+                    | EditorInfo.IME_FLAG_NO_FULLSCREEN;
+            info.initialSelStart = 0;
+            info.initialSelEnd = 0;
+            return new Connection(this);
+        }
+    }
+
+    private static final class Connection extends BaseInputConnection {
+        private final TextInput view;
+
+        Connection(TextInput view) {
+            super(view, false);
+            this.view = view;
+        }
+
+        @Override
+        public boolean commitText(CharSequence text, int newCursorPosition) {
+            view.composing = false;
+            typed("commit", "text", text.toString());
+            return true;
+        }
+
+        @Override
+        public boolean setComposingText(CharSequence text, int newCursorPosition) {
+            view.composing = text.length() > 0;
+            typed("compose", "text", text.toString());
+            return true;
+        }
+
+        @Override
+        public boolean finishComposingText() {
+            // The composed text stays as it is shown: it becomes the committed text.
+            view.composing = false;
+            return true;
+        }
+
+        @Override
+        public boolean deleteSurroundingText(int beforeLength, int afterLength) {
+            for (int i = 0; i < Math.min(beforeLength, 256); i++) {
+                typed("key", "key", "backspace");
+            }
+            for (int i = 0; i < Math.min(afterLength, 256); i++) {
+                typed("key", "key", "delete");
+            }
+            return true;
+        }
+
+        @Override
+        public boolean sendKeyEvent(KeyEvent event) {
+            if (event.getAction() != KeyEvent.ACTION_DOWN) {
+                return true;
+            }
+            String key;
+            switch (event.getKeyCode()) {
+                case KeyEvent.KEYCODE_DEL: key = "backspace"; break;
+                case KeyEvent.KEYCODE_FORWARD_DEL: key = "delete"; break;
+                case KeyEvent.KEYCODE_ENTER:
+                case KeyEvent.KEYCODE_NUMPAD_ENTER: key = "enter"; break;
+                case KeyEvent.KEYCODE_DPAD_LEFT: key = "left"; break;
+                case KeyEvent.KEYCODE_DPAD_RIGHT: key = "right"; break;
+                case KeyEvent.KEYCODE_MOVE_HOME: key = "home"; break;
+                case KeyEvent.KEYCODE_MOVE_END: key = "end"; break;
+                case KeyEvent.KEYCODE_TAB: key = "tab"; break;
+                default:
+                    int c = event.getUnicodeChar();
+                    if (c != 0) {
+                        typed("commit", "text", new String(Character.toChars(c)));
+                    }
+                    return true;
+            }
+            typed("key", "key", key);
+            return true;
+        }
+
+        @Override
+        public boolean performEditorAction(int actionCode) {
+            typed("key", "key", "enter");
+            return true;
+        }
+    }
+
+    // ---- Documents (the Storage Access Framework) -------------------------------------------------
+
+    /** Ask for a document to open; the answer is a "picked" event with this request number. */
+    public static void pickOpen(int request, String[] mimeTypes) {
+        SolidCraftActivity activity = current;
+        if (activity == null) {
+            answerCancelled(request);
+            return;
+        }
+        activity.runOnUiThread(() -> {
+            Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            intent.addCategory(Intent.CATEGORY_OPENABLE);
+            intent.setType("*/*");
+            if (mimeTypes != null && mimeTypes.length > 0) {
+                intent.putExtra(Intent.EXTRA_MIME_TYPES, mimeTypes);
+            }
+            intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
+                    | Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                    | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+            start(activity, intent, request);
+        });
+    }
+
+    /** Ask where to save a new document named {@code name}; answered as {@link #pickOpen} is. */
+    public static void pickSave(int request, String name, String mimeType) {
+        SolidCraftActivity activity = current;
+        if (activity == null) {
+            answerCancelled(request);
+            return;
+        }
+        activity.runOnUiThread(() -> {
+            Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+            intent.addCategory(Intent.CATEGORY_OPENABLE);
+            intent.setType(mimeType);
+            intent.putExtra(Intent.EXTRA_TITLE, name);
+            intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
+                    | Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                    | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+            start(activity, intent, request);
+        });
+    }
+
+    private static void start(SolidCraftActivity activity, Intent intent, int request) {
+        try {
+            activity.startActivityForResult(intent, request);
+        } catch (Exception e) {
+            Log.e(TAG, "no document picker", e);
+            answerCancelled(request);
+        }
+    }
+
+    private static void answerCancelled(int request) {
+        try {
+            JSONObject event = new JSONObject();
+            event.put("kind", "picked");
+            event.put("request", request);
+            event.put("uri", JSONObject.NULL);
+            event.put("name", JSONObject.NULL);
+            post(event);
+        } catch (JSONException e) {
+            Log.e(TAG, "picked", e);
+        }
+    }
+
+    /** The name a document's provider shows for it, or its uri's last part. */
+    private static String displayName(Uri uri) {
+        Context context = application;
+        if (context != null) {
+            try (Cursor cursor = context.getContentResolver().query(uri, new String[] {OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+                if (cursor != null && cursor.moveToFirst() && !cursor.isNull(0)) {
+                    return cursor.getString(0);
+                }
+            } catch (Exception e) {
+                Log.w(TAG, "no name for " + uri + ": " + e);
+            }
+        }
+        String last = uri.getLastPathSegment();
+        return last == null ? "" : last;
+    }
+
+    /**
+     * Copy document {@code uri} into the file at {@code path}. Blocks: called on a worker thread.
+     * Returns null, or what went wrong.
+     */
+    public static String copyIn(String uri, String path) {
+        Context context = application;
+        if (context == null) {
+            return "the app is closing";
+        }
+        File file = new File(path);
+        File parent = file.getParentFile();
+        if (parent != null && !parent.isDirectory() && !parent.mkdirs()) {
+            return "cannot make " + parent;
+        }
+        File part = new File(path + ".part");
+        try (InputStream in = context.getContentResolver().openInputStream(Uri.parse(uri));
+                OutputStream out = new FileOutputStream(part)) {
+            if (in == null) {
+                return "the document cannot be read";
+            }
+            copy(in, out);
+        } catch (Exception e) {
+            part.delete();
+            return e.toString();
+        }
+        if (!part.renameTo(file)) {
+            part.delete();
+            return "cannot write " + path;
+        }
+        return null;
+    }
+
+    /**
+     * Copy the file at {@code path} over document {@code uri}. Blocks: called on a worker thread.
+     * Returns null, or what went wrong.
+     */
+    public static String copyOut(String path, String uri) {
+        Context context = application;
+        if (context == null) {
+            return "the app is closing";
+        }
+        ContentResolver resolver = context.getContentResolver();
+        try (InputStream in = new FileInputStream(path);
+                OutputStream out = openTruncated(resolver, Uri.parse(uri))) {
+            if (out == null) {
+                return "the document cannot be written";
+            }
+            copy(in, out);
+            return null;
+        } catch (Exception e) {
+            return e.toString();
+        }
+    }
+
+    /** A document opened for writing from its start: "wt" where the provider has it, else "w". */
+    private static OutputStream openTruncated(ContentResolver resolver, Uri uri) throws Exception {
+        try {
+            return resolver.openOutputStream(uri, "wt");
+        } catch (IllegalArgumentException | UnsupportedOperationException e) {
+            return resolver.openOutputStream(uri, "w");
+        }
+    }
+
+    private static void copy(InputStream in, OutputStream out) throws java.io.IOException {
+        byte[] buffer = new byte[1 << 16];
+        int n;
+        while ((n = in.read(buffer)) > 0) {
+            out.write(buffer, 0, n);
+        }
+        out.flush();
+    }
+
+    /** Remove a document the app created and did not write (an export that failed). */
+    public static void deleteDocument(String uri) {
+        Context context = application;
+        if (context == null) {
+            return;
+        }
+        try {
+            DocumentsContract.deleteDocument(context.getContentResolver(), Uri.parse(uri));
+        } catch (Exception e) {
+            Log.w(TAG, "could not remove " + uri + ": " + e);
+        }
+    }
+
+    // ---- The clipboard ----------------------------------------------------------------------------
+
+    public static void setClipboard(String text) {
+        SolidCraftActivity activity = current;
+        if (activity == null) {
+            return;
+        }
+        activity.runOnUiThread(() -> {
+            ClipboardManager clipboard = (ClipboardManager) activity.getSystemService(Context.CLIPBOARD_SERVICE);
+            if (clipboard != null) {
+                clipboard.setPrimaryClip(ClipData.newPlainText("SolidCraft", text));
+            }
+        });
+    }
+
+    /** The clipboard's text, or null. Android lets only the app in front read it. */
+    public static String clipboard() {
+        SolidCraftActivity activity = current;
+        if (activity == null) {
+            return null;
+        }
+        try {
+            ClipboardManager clipboard = (ClipboardManager) activity.getSystemService(Context.CLIPBOARD_SERVICE);
+            if (clipboard == null || !clipboard.hasPrimaryClip()) {
+                return null;
+            }
+            ClipData clip = clipboard.getPrimaryClip();
+            if (clip == null || clip.getItemCount() == 0) {
+                return null;
+            }
+            CharSequence text = clip.getItemAt(0).coerceToText(activity);
+            return text == null ? null : text.toString();
+        } catch (Exception e) {
+            Log.w(TAG, "clipboard: " + e);
+            return null;
+        }
+    }
+
+    // ---- Leaving ----------------------------------------------------------------------------------
+
+    /** The app was asked to quit (File > Exit): close the Activity, and with it the app. */
+    public static void quit() {
+        SolidCraftActivity activity = current;
+        if (activity != null) {
+            activity.runOnUiThread(activity::finishAndRemoveTask);
+        }
+    }
+}
