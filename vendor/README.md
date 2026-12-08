@@ -293,6 +293,26 @@ SolidCraft changes:
   its parent (#22313). A window with an explicit parent
   (`WindowAttributes::with_parent_window`) is a child window as in winit.
 
+- `src/platform_impl/android/mod.rs`, `src/platform/android.rs` (SolidCraft for Android,
+  `apps/solidcraft-android`, docs/android.md). Android only; no other platform's code changes:
+  - `MainEvent::Destroy` ends the event loop (the application sees `LoopExiting`). The
+    Activity's `onDestroy` waits on the Java main thread until `android_main` returns, and winit
+    0.30 only logged the event, so the loop ran on and the app stopped responding.
+  - `ModifiersChanged` is sent when a key or motion event's meta state names other modifier keys
+    than the last one did. winit 0.30 sent none on Android, so Ctrl and Shift never reached
+    applications from a hardware keyboard.
+  - A mouse (a `TOOL_TYPE_MOUSE` pointer, or a `SOURCE_MOUSE` event, such as a touchpad driving
+    the pointer) moves the cursor (`CursorMoved`) and presses its buttons (`MouseInput`, from the
+    event's button state and `ACTION_BUTTON_PRESS`/`RELEASE`, each change sent once) instead of
+    arriving as touches; a hovering pen or mouse moves the cursor (`CursorEntered`, `CursorMoved`,
+    `CursorLeft` for `ACTION_HOVER_*`); `ACTION_SCROLL` is a `MouseWheel` in lines where the
+    cursor is (`-AXIS_HSCROLL`, `AXIS_VSCROLL`). winit 0.30 turned every pointer into a touch and
+    dropped hover, buttons and the wheel. Fingers and a pen's tip stay touches.
+  - `platform::android::{touch_reading, cursor_reading}` give each touch's and the cursor's
+    `PointerReading`: the tool (`getToolType`: finger, stylus, eraser, mouse, palm), a pen's tilt
+    and orientation, and the button state, recorded just before the event is sent, so an
+    application can tell a pen from a finger (docs/input-sources.md).
+
 ## occt-capi (MIT OR Apache-2.0; Open CASCADE itself LGPL-2.1-only WITH OCCT-exception-1.0)
 
 `vendor/occt-capi` is the Open CASCADE (OCCT) C ABI module behind `solidcraft-kernel`'s opt-in
