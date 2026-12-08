@@ -2110,6 +2110,7 @@ fn bisect_with_ends(
         limits,
         budget,
         false,
+        false,
         piece,
         ends,
     )?;
@@ -2125,6 +2126,16 @@ fn bisect_with_ends(
 /// `Proved`, `ExceedsOver`, and `BudgetStopped`/`Unproved` does not need to evaluate second
 /// partials on every remaining piece once the budget has parked a piece and no remaining
 /// endpoint exceeds `enough`. Returns the outcome together with the number of pieces popped.
+///
+/// With `leap`, a piece that does not close is cut into as many as [`LEAP_LEVELS`] levels of
+/// halves at once, as many as its second term says it needs: the term of a piece whose
+/// second derivative is enclosed over the piece falls about with the cube of its length (the
+/// square of the length times the enclosure's width, which grows with the length), so the
+/// halves `j` levels down have a term about `8^-j` of it, and the levels between are not
+/// bounded. Where that guess is short, the halves are cut on as without it. The halves are
+/// the ones the bisection would reach, so their end values are the same numbers; the bound,
+/// the largest over other pieces, is a bound all the same but not the same number: only for a
+/// caller that takes every bound at most `enough` alike.
 fn bisect_core(
     [lo, hi]: [f64; 2],
     first_pieces: usize,
@@ -2134,6 +2145,7 @@ fn bisect_core(
     [enough, over]: [f64; 2],
     budget: Option<usize>,
     collapse_unproved: bool,
+    leap: bool,
     mut piece: impl FnMut(f64, f64) -> Result<Option<PieceBound>>,
     mut ends: Option<&mut dyn FnMut(f64) -> Result<Option<f64>>>,
 ) -> Result<(BisectOutcome, u64)> {
@@ -2185,6 +2197,7 @@ fn bisect_core(
                 (capped.is_some(), made + 2 > capped.unwrap_or(MAX_PIECES))
             };
             let mut slack = f64::INFINITY;
+            let mut levels = 1_u32;
             match piece(a, b) {
                 Ok(Some(p)) => {
                     let bound = (Ivl::from(p.ends) + Ivl::from(p.with_slack)).hi;
@@ -2224,6 +2237,9 @@ fn bisect_core(
                         continue;
                     }
                     slack = p.slack;
+                    if leap {
+                        levels = leap_levels(p.term, enough - p.ends - p.slack);
+                    }
                 }
                 Err(e) if e.is_unported_or_cancelled() => return Err(e),
                 // a box past the net, on a knot line of too low a continuity: a smaller piece
@@ -2253,6 +2269,37 @@ fn bisect_core(
                     }
                 }
             }
+            // (a leap: halves `levels` down at once, while the depth, the budget and the
+            // halving allow; one level as before otherwise)
+            if levels > 1 {
+                let cap = budget
+                    .filter(|_| seen <= enough)
+                    .unwrap_or(MAX_PIECES)
+                    .min(MAX_PIECES);
+                let mut halves = vec![(a, mid), (mid, b)];
+                let mut down = 1_u32;
+                while down < levels && depth + down < MAX_DEPTH && made + 2 * halves.len() <= cap {
+                    let mut next = Vec::with_capacity(2 * halves.len());
+                    for &(x, y) in &halves {
+                        let m = 0.5 * (x + y);
+                        if !(x < m && m < y) {
+                            break;
+                        }
+                        next.push((x, m));
+                        next.push((m, y));
+                    }
+                    if next.len() != 2 * halves.len() {
+                        break;
+                    }
+                    halves = next;
+                    down += 1;
+                }
+                made += halves.len();
+                for &(x, y) in halves.iter().rev() {
+                    stack.push((x, y, depth + down, slack));
+                }
+                continue;
+            }
             made += 2;
             stack.push((mid, b, depth + 1, slack));
             stack.push((a, mid, depth + 1, slack));
@@ -2274,6 +2321,28 @@ fn bisect_core(
         BisectOutcome::Unproved
     };
     Ok((outcome, evaluated))
+}
+
+/// The most levels of halves [`bisect_core`] cuts a piece into at once with `leap` (16
+/// pieces).
+const LEAP_LEVELS: u32 = 4;
+
+/// The levels of halves a piece whose second term is `term` needs for each to close under
+/// `room` (the cutoff less its end values and its slack, which no cut shrinks), the term taken
+/// to fall eight times a level ([`bisect_core`]'s `leap`): at least 1, at most
+/// [`LEAP_LEVELS`]; 1 where `room` is not positive (the end values and the slack are at the
+/// cutoff: the halves are looked at one level down, as without the leap).
+fn leap_levels(term: f64, room: f64) -> u32 {
+    if !(room > 0.0 && term.is_finite()) {
+        return 1;
+    }
+    let mut levels = 1;
+    let mut left = term / 8.0;
+    while left > room && levels < LEAP_LEVELS {
+        left /= 8.0;
+        levels += 1;
+    }
+    levels
 }
 
 /// Not upstream (#19889): `end` for the look at the end values of [`bisect_with_ends`],
@@ -7633,6 +7702,7 @@ fn bound_trim_pair(
                     [enough_gap, enough_gap],
                     Some(id_budget),
                     true,
+                    false,
                     |a, b| {
                         k.check_cancelled(OP)?;
                         piece_reparametrised(&sides, net, a, b, true, end)
@@ -7690,6 +7760,7 @@ fn bound_trim_pair(
                cuts: &[f64],
                collapse: bool,
                centre: bool,
+               leap: bool,
                endpoints: &mut BTreeMap<u64, f64>|
      -> Result<Option<f64>> {
         let sides = Sides {
@@ -7726,6 +7797,7 @@ fn bound_trim_pair(
                 [enough_gap, over_limit],
                 budget,
                 collapse,
+                leap,
                 |a, b| {
                     k.check_cancelled(OP)?;
                     piece_reparametrised(&sides, net, a, b, centre, end)
@@ -7764,17 +7836,19 @@ fn bound_trim_pair(
     // and no piece is cut further past [`MAX_PIECES`]: the work stays bounded.)
     let with_psi = |psi: &NurbsCurve| -> Result<Option<f64>> {
         let mut endpoints = BTreeMap::new();
-        // (#22467: when the caller treats every proved bound at most `enough` identically and
-        // the pair is far from the origin, try a centred pass capped at `target` first so exact
-        // far-origin trims close without exhausting `MAX_PIECES` before `recentred_retry`. Any
-        // trim whose true gap exceeds `enough` aborts immediately on the endpoint check and
-        // falls through to the uncentred pass, keeping exact raised tolerances bit-exact.)
-        if any_within_enough
-            && enough.is_finite()
-            && target > c_slack
-            && (net.far_from_origin || curve_is_far_from_origin(cn))
-        {
+        // (#22467: when the caller treats every proved bound at most `enough` identically, try a
+        // pass capped at `target` first, centred where the pair is far from the origin, so
+        // exact far-origin trims close without exhausting `MAX_PIECES` before
+        // `recentred_retry`. Any trim whose true gap exceeds `enough` aborts immediately on the
+        // endpoint check and falls through to the uncentred pass, keeping exact raised
+        // tolerances bit-exact. Near the origin the pass leaps ([`bisect_core`]): its bound
+        // only has to be at most `enough`, so the levels a piece's term says it will not close
+        // at are not bounded. A screw sweep's flank trims over their last half turn, 7e-6 off
+        // their edges against `1e-5`, closed three levels under the first pieces everywhere:
+        // 532 pieces each before. The far pass is as it was.)
+        if any_within_enough && enough.is_finite() && target > c_slack {
             let target_gap = (Ivl::from(target) - Ivl::from(c_slack)).lo;
+            let far = net.far_from_origin || curve_is_far_from_origin(cn);
             if target_gap > 0.0 {
                 if let Some(g) = run(
                     psi,
@@ -7784,7 +7858,8 @@ fn bound_trim_pair(
                     target_gap,
                     &[],
                     false,
-                    true,
+                    far,
+                    !far,
                     &mut endpoints,
                 )? {
                     if g.is_finite() && g <= enough && g <= over {
@@ -7802,6 +7877,7 @@ fn bound_trim_pair(
             over,
             &[],
             collapse_unproved,
+            false,
             false,
             &mut endpoints,
         )?;
@@ -7831,6 +7907,7 @@ fn bound_trim_pair(
                     &cuts,
                     collapse_unproved,
                     false,
+                    false,
                     &mut endpoints,
                 )? {
                     first = Some(first.map_or(g, |b| b.min(g)));
@@ -7848,6 +7925,7 @@ fn bound_trim_pair(
                 over,
                 &cuts,
                 collapse_unproved,
+                false,
                 false,
                 &mut BTreeMap::new(),
             )
@@ -9465,6 +9543,55 @@ mod tests {
     /// budget only stops the search for a bound at most `enough`), a piece whose bound is
     /// within the largest end value closes as it stands, and an end value past `over` gives an
     /// infinite bound at once (#18166).
+    /// A leaping bisection ([`bisect_core`]'s `leap`) of a gap whose pieces' terms fall with
+    /// the cube of their length proves the same cutoff with the levels between skipped: the
+    /// end values 0.7, a term `h^3` that closes under 0.3 at the fourth level below 32 first
+    /// pieces. Without the leap 32 + 64 + 128 + 256 + 512 pieces are bounded; with it the
+    /// first 32 and the 512 halves. Both bounds are at most the cutoff, and an end value past
+    /// it ends the leaping pass as it ends the other.
+    #[test]
+    fn a_leaping_bisection_proves_the_cutoff_with_fewer_pieces() {
+        let k_term = 0.3 * 0.999 * 512.0_f64.powi(3);
+        let piece = |a: f64, b: f64| {
+            let h = b - a;
+            Ok(Some(PieceBound::exact(0.7, k_term * h * h * h)))
+        };
+        let run = |leap: bool, enough: f64| {
+            bisect_core(
+                [0.0, 1.0],
+                32,
+                &[],
+                0.0,
+                1.0e-13,
+                [enough, enough],
+                None,
+                false,
+                leap,
+                piece,
+                None,
+            )
+            .unwrap()
+        };
+        let (plain, plain_pieces) = run(false, 1.0);
+        let (leapt, leapt_pieces) = run(true, 1.0);
+        assert!(
+            matches!(plain, BisectOutcome::Proved(g) if g <= 1.0),
+            "{plain_pieces}"
+        );
+        assert!(
+            matches!(leapt, BisectOutcome::Proved(g) if g <= 1.0),
+            "{leapt_pieces}"
+        );
+        assert_eq!(plain_pieces, 32 + 64 + 128 + 256 + 512);
+        assert_eq!(leapt_pieces, 32 + 512);
+        assert_eq!(leap_levels(1.0, 0.3), 1);
+        assert_eq!(leap_levels(1.0, 0.1), 2);
+        assert_eq!(leap_levels(1.0, 0.0), 1);
+        assert_eq!(leap_levels(1.0e9, 1.0), LEAP_LEVELS);
+        // (end values past the cutoff: both stop at once)
+        assert!(matches!(run(true, 0.5).0, BisectOutcome::ExceedsOver));
+    }
+
     #[test]
     fn a_budget_stops_only_the_search_below_enough() {
         // (end values 1 at the middle, 0.5 elsewhere; a term 0.1 h² closes at h of 1e-6)
