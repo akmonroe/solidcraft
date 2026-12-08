@@ -435,6 +435,17 @@ pub fn phase(step: &str) {
     }
 }
 
+/// The app went into the background (`true`), where the system may end it without notice, as
+/// Android does to free memory, or came back (`false`). A run that ends in the background is no
+/// unclean exit unless a native crash handler caught something; a panic there is reported as
+/// any other.
+pub fn background(yes: bool) {
+    let Some(s) = STATE.get() else { return };
+    if let Ok(mut j) = s.journal.lock() {
+        j.set_background(yes);
+    }
+}
+
 /// A step of getting a window's graphics up (egui-wgpu's `window surface`, `surface configure`,
 /// …): the [`phase`] until the app is [`RUNNING`], ignored after. A window opened later (the
 /// agent chat on its own, say) goes through the same steps, and must not make a crash an hour
@@ -1016,6 +1027,8 @@ struct Journal {
     /// The app reached [`RUNNING`] once: later startup steps are not startup ([`startup_step`]).
     running: bool,
     environment: Option<String>,
+    /// The app is in the background ([`background`]; kept across rebases).
+    background: bool,
 }
 
 impl Journal {
@@ -1044,6 +1057,7 @@ impl Journal {
             phase_step: None,
             running: false,
             environment: None,
+            background: false,
         };
         j.rebase(&json!("new"), 0, None);
         j
@@ -1059,6 +1073,13 @@ impl Journal {
 
     fn record(&mut self, v: &Value) {
         self.write(&v.to_string());
+    }
+
+    fn set_background(&mut self, yes: bool) {
+        if self.background != yes {
+            self.background = yes;
+            self.record(&json!({ "background": yes }));
+        }
     }
 
     /// A new base: `base`, the design the commands after it start from, and `ids`, the session's
@@ -1082,6 +1103,9 @@ impl Journal {
         self.record(&line);
         for line in [self.phase.clone(), self.environment.clone()].into_iter().flatten() {
             self.write(&line);
+        }
+        if self.background {
+            self.record(&json!({ "background": true }));
         }
     }
 
@@ -1139,6 +1163,8 @@ struct JournalRead {
     recent: Vec<Value>,
     complete: bool,
     reported: bool,
+    /// The app was in the background when the journal ended ([`background`]).
+    background: bool,
     /// The latest startup step and how many milliseconds after the start it began.
     phase: Option<(String, u64)>,
     /// The renderer, once known.
@@ -1172,11 +1198,14 @@ fn read_journal_file(mut file: File) -> JournalRead {
             r.header = v;
             continue;
         }
-        // Startup steps and the renderer say nothing about whether the run was reported.
-        if v.get("phase").is_none() && v.get("environment").is_none() {
+        // Startup steps, the renderer and the background say nothing about whether the run was
+        // reported.
+        if v.get("phase").is_none() && v.get("environment").is_none() && v.get("background").is_none() {
             r.reported = v.get("reported").is_some();
         }
-        if let Some(b) = v.get("base") {
+        if let Some(b) = v.get("background").and_then(Value::as_bool) {
+            r.background = b;
+        } else if let Some(b) = v.get("base") {
             r.base = b.clone();
             r.ids = v.get("ids").and_then(Value::as_u64);
             r.replay.clear();
@@ -1240,7 +1269,7 @@ pub struct DeadSession {
 
 /// The journal `run` left in the crash folder `dir`, once it has ended (nobody holds its lock):
 /// its process id, last written while the run lasted. `None` when there is none, or when it says
-/// the run ended cleanly or was reported already.
+/// the run ended cleanly, in the background ([`background`]) or was reported already.
 pub fn dead_session(dir: &Path, run: &crate::recovery::Run) -> Option<DeadSession> {
     let written = |p: &Path| {
         fs::metadata(p).ok().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs())
@@ -1268,6 +1297,9 @@ pub fn dead_session(dir: &Path, run: &crate::recovery::Run) -> Option<DeadSessio
         })
         .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
         .filter(Value::is_object);
+    if j.background && native.is_none() {
+        return None;
+    }
     let step = j.phase.as_ref().map(|(p, _)| p.as_str()).filter(|p| *p != RUNNING);
     let module = native.as_ref().and_then(|n| n.get("module")).and_then(Value::as_str).unwrap_or_default();
     let short = module.rsplit(['\\', '/']).next().unwrap_or_default().to_ascii_lowercase();
@@ -1311,6 +1343,13 @@ fn unclean_exit(dir: &Path, build: &Build, journal: &Path) {
     let (native_file, dump_file) = native_paths_for(journal);
     let native = fs::read(&native_file).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).filter(Value::is_object);
     if j.reported {
+        return;
+    }
+    if j.background && native.is_none() {
+        solidcraft_geom::note!(
+            "SolidCraft: the run started {} ended in the background; not reported",
+            j.header.get("start").and_then(Value::as_str).unwrap_or("?")
+        );
         return;
     }
     let was = j.header.get("version").and_then(Value::as_str).unwrap_or("?");
@@ -1393,6 +1432,7 @@ fn unclean_exit(dir: &Path, build: &Build, journal: &Path) {
             phase_step: None,
             running: false,
             environment: None,
+            background: false,
         }),
         known: Mutex::new(list(dir).into_iter().filter_map(|s| sig_of(&s.id).map(|sig| (sig, (0, s.id)))).collect()),
         written: AtomicUsize::new(0),
