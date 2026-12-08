@@ -90,7 +90,15 @@ public final class SolidCraftActivity extends NativeActivity {
             return view.onApplyWindowInsets(insets);
         });
         decor.requestApplyInsets();
-        opened(getIntent());
+        // Brought back after Android ended the process, or from Recents, the Activity is handed
+        // the intent it was first started with again: a document it opened then is open already
+        // (the app reopens what was open), and must not open twice.
+        Intent intent = getIntent();
+        boolean again = savedInstanceState != null
+                || (intent != null && (intent.getFlags() & Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0);
+        if (!again) {
+            opened(intent);
+        }
     }
 
     /**
