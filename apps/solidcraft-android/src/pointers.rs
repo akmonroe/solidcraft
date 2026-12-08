@@ -42,6 +42,16 @@ fn source(tool: PointerTool) -> Source {
     }
 }
 
+/// A touch's pressure, 0 to 1: Android reports it as a share of the most (winit's `Normalized`).
+fn pressure(force: Force) -> f32 {
+    let share = match force {
+        Force::Normalized(share) => share,
+        Force::Calibrated { force, max_possible_force, .. } if max_possible_force > 0.0 => force / max_possible_force,
+        Force::Calibrated { .. } => 0.0,
+    };
+    share.clamp(0.0, 1.0) as f32
+}
+
 /// A pen's tilt as the stream has it: its altitude above the screen, and its azimuth from +x
 /// toward +y (down the screen). Android's tilt is the angle away from upright, and a device
 /// without the axis reports 0: only a tilt above 0 is a reading.
@@ -137,7 +147,7 @@ impl Pointers {
                 // A pen's eraser end, or its eraser held, is the eraser bit (32), as on the web.
                 e.buttons = if source == Source::Eraser { down * 32 } else { down };
                 e.button = matches!(phase, Phase::Down | Phase::Up).then_some(if source == Source::Eraser { 5 } else { 0 });
-                e.sample.pressure = touch.force.map(|f: Force| f.normalized() as f32);
+                e.sample.pressure = touch.force.map(pressure);
                 e.sample.tilt = tilt(&reading);
                 self.frame.push(e);
             }

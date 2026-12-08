@@ -496,34 +496,6 @@ impl TessGpu {
         Ok(mesh)
     }
 
-    /// Whether this device's evaluation gives a plane, a rational B-spline and a turned surface
-    /// the points they have at parameters where those points are known exactly (written out in
-    /// [`check_plan`], not evaluated here), with normals of unit length. A driver that compiles
-    /// the shader and then writes wrong points loses the curved faces it evaluates: they stay
-    /// pickable but are not drawn (#17952, an Adreno 540 under Vulkan). A device that fails
-    /// builds bodies on the CPU instead. Blocks until the GPU is done (native).
-    #[cfg(not(target_arch = "wasm32"))]
-    pub fn check(&self) -> Result<()> {
-        let (plan, expected) = check_plan();
-        let mesh = self.evaluate(&plan)?;
-        if mesh.positions.len() != expected.len() || mesh.normals.len() != expected.len() {
-            return Err(GpuError::Failed(format!("{} points evaluated where {} were asked for", mesh.positions.len(), expected.len())));
-        }
-        for (k, (got, want)) in mesh.positions.iter().zip(&expected).enumerate() {
-            let off = (got.x - want.x).abs().max((got.y - want.y).abs()).max((got.z - want.z).abs());
-            if !(off <= CHECK_TOLERANCE) {
-                return Err(GpuError::Failed(format!("point {k} evaluated at {got:?}, not at {want:?}")));
-            }
-        }
-        for (k, n) in mesh.normals.iter().enumerate() {
-            let square = n.x * n.x + n.y * n.y + n.z * n.z;
-            if !((square - 1.0).abs() <= 2.0 * CHECK_TOLERANCE) {
-                return Err(GpuError::Failed(format!("normal {k} is {n:?}, not of unit length")));
-            }
-        }
-        Ok(())
-    }
-
     /// Upload `plan` and create the buffers its evaluation writes; nothing runs until
     /// [`TessGpu::record`]. Refused (so the caller draws its CPU mesh) for a plan with more than
     /// [`MAX_BATCH`] vertices or a face without an evaluable surface.
@@ -668,57 +640,32 @@ impl TessGpu {
     }
 }
 
-/// How far [`TessGpu::check`] lets an evaluated point be from its known place, along each axis:
-/// the shader evaluates in f32, and the points lie within a few units of the origin.
+/// A host's test of a device's GPU evaluation, run before the device evaluates bodies
+/// ([`set_tessellation_check`]).
 #[cfg(not(target_arch = "wasm32"))]
-const CHECK_TOLERANCE: f64 = 1e-3;
+pub type TessellationCheck = fn(&TessGpu) -> bool;
 
-/// [`TessGpu::check`]'s plan, one face on each kind of surface the evaluation reads, and the
-/// points its vertices lie at, in order: the plane `(1, 2, 3) + u·(2, 0, 0) + v·(0, 0.5, 0)`; a
-/// quarter of the unit circle about Z as a rational quadratic along `u`, rising 2 along `v`
-/// (its middle weight is 1/√2, so `u = 0.5` lies at 45°); and the line from `(1, 0, 0)` to
-/// `(1, 0, 3)` turned about Z by `v` radians.
 #[cfg(not(target_arch = "wasm32"))]
-fn check_plan() -> (cad_mesh::TessPlan, Vec<Vec3>) {
-    use cad_mesh::plan::{Curve, Surface};
-    use std::f64::consts::{FRAC_1_SQRT_2 as R, FRAC_PI_2, PI};
-    let plane = Surface::Plane { origin: Vec3::new(1.0, 2.0, 3.0), du: Vec3::new(2.0, 0.0, 0.0), dv: Vec3::new(0.0, 0.5, 0.0) };
-    let quarter = Surface::Nurbs {
-        degree: [2, 1],
-        knots: [vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0], vec![0.0, 0.0, 1.0, 1.0]],
-        count: [3, 2],
-        ctrl: vec![[1.0, 0.0, 0.0, 1.0], [R, R, 0.0, R], [0.0, 1.0, 0.0, 1.0], [1.0, 0.0, 2.0, 1.0], [R, R, 2.0 * R, R], [0.0, 1.0, 2.0, 1.0]],
-        closed: [false, false],
-    };
-    let turned = Surface::Revolved {
-        profile: Curve { degree: 1, knots: vec![0.0, 0.0, 1.0, 1.0], ctrl: vec![[1.0, 0.0, 0.0, 1.0], [1.0, 0.0, 3.0, 1.0]] },
-        origin: Vec3::ZERO,
-        axis: Vec3::Z,
-        transform: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]],
-        swap: false,
-    };
-    let samples: [&[([f64; 2], Vec3)]; 3] = [
-        &[([0.0, 0.0], Vec3::new(1.0, 2.0, 3.0)), ([1.0, 2.0], Vec3::new(3.0, 3.0, 3.0)), ([0.25, -1.0], Vec3::new(1.5, 1.5, 3.0))],
-        &[
-            ([0.0, 0.0], Vec3::new(1.0, 0.0, 0.0)),
-            ([0.5, 0.0], Vec3::new(R, R, 0.0)),
-            ([0.5, 0.5], Vec3::new(R, R, 1.0)),
-            ([1.0, 1.0], Vec3::new(0.0, 1.0, 2.0)),
-        ],
-        &[
-            ([0.0, 0.0], Vec3::new(1.0, 0.0, 0.0)),
-            ([1.0, FRAC_PI_2], Vec3::new(0.0, 1.0, 3.0)),
-            ([0.5, PI], Vec3::new(-1.0, 0.0, 1.5)),
-            ([0.0, 3.0 * FRAC_PI_2], Vec3::new(0.0, -1.0, 0.0)),
-        ],
-    ];
-    let mut plan = cad_mesh::TessPlan { surfaces: vec![plane, quarter, turned], ..Default::default() };
-    let mut expected = Vec::new();
-    for (face, points) in (0u32..).zip(samples) {
-        plan.faces.push(FacePlan { face, surface: Some(face), uv: points.iter().map(|(uv, _)| *uv).collect(), ..Default::default() });
-        expected.extend(points.iter().map(|(_, point)| *point));
-    }
-    (plan, expected)
+static TESSELLATION_CHECK: std::sync::OnceLock<TessellationCheck> = std::sync::OnceLock::new();
+
+/// Have each view's GPU tessellation pass `check` before it evaluates bodies: one that fails
+/// leaves them to the CPU mesh. Set once, before the first view; a second call changes nothing.
+/// A driver can compile the shader and then evaluate curved faces wrongly (#17952), and only the
+/// host can say what the right points are: the kernel's.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn set_tessellation_check(check: TessellationCheck) {
+    let _ = TESSELLATION_CHECK.set(check);
+}
+
+/// Whether `t` passes the host's check, if it set one.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn passes_check(check: Option<TessellationCheck>, t: &TessGpu) -> bool {
+    check.is_none_or(|check| check(t))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn tessellation_check() -> Option<TessellationCheck> {
+    TESSELLATION_CHECK.get().copied()
 }
 
 /// Words per vertex: u, v (f32 bits), surface, flags, then a vec4 position.

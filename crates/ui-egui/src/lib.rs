@@ -136,6 +136,8 @@ pub use solidcraft_ui_kit::frame;
 pub mod frame_rate;
 pub mod gizmo;
 pub mod gpu;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod gpu_check;
 pub mod help;
 pub use solidcraft_ui_kit::history_bar;
 mod history_folds;

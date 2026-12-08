@@ -105,6 +105,9 @@ pub fn run(app: AndroidApp) {
         log::error!("Android: the Activity cannot be called: {e}");
     }
     solidcraft_ui_kit::set_clipboard_reader(java::clipboard);
+    // Android's many GPU drivers are where an evaluation that compiles has been seen to evaluate
+    // curved faces wrongly (#17952): a device's is checked against the kernel's before it is used.
+    solidcraft_viewport_gpu::set_tessellation_check(solidcraft_ui_egui::gpu_check::tessellation_agrees);
     solidcraft_engine::kernel::start();
     solidcraft_engine::kernel::rigor::follow_designs();
     solidcraft_engine::use_step_import_store();

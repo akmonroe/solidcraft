@@ -43,6 +43,8 @@ solidcraft-viewport = { workspace = true }
 solidcraft-views = { workspace = true }
 solidcore-record = { workspace = true }
 cad-values = { workspace = true }
+# The display plan of the GPU evaluation check (src/gpu_check.rs).
+cad-mesh = { workspace = true }
 solidcraft-kernel = { workspace = true }
 solidcraft-engine = { workspace = true }
 solidcraft-feature-forms = { workspace = true }
