@@ -5212,7 +5212,16 @@ pub fn tessellation(adapter: &wgpu::Adapter, device: &wgpu::Device, queue: &wgpu
         return None;
     }
     match crate::TessGpu::with_shader(info.name.clone(), device.clone(), queue.clone(), shader) {
-        Ok(t) => Some(t),
+        Ok(t) => {
+            // Android's many GPU drivers are where an evaluation that compiles has been seen to
+            // write wrong points (#17952): there it is checked against known points first.
+            #[cfg(target_os = "android")]
+            if let Err(e) = t.check() {
+                log::warn!("bodies are built on the CPU on {} ({:?}): its evaluation failed a check: {e}", info.name, info.backend);
+                return None;
+            }
+            Some(t)
+        }
         Err(e) => {
             log::warn!("bodies are built on the CPU on {} ({:?}): {e}", info.name, info.backend);
             None

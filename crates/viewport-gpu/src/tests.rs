@@ -251,6 +251,20 @@ fn a_regular_boundary_normal_survives_large_inward_spacing() {
     }
 }
 
+/// The device check (`TessGpu::check`) passes where the evaluation writes the right points, and
+/// fails where a driver compiles the shader but writes wrong ones (#17952): there bodies are
+/// built on the CPU.
+#[test]
+fn the_evaluation_check_passes_on_a_working_device_and_fails_on_wrong_points() {
+    let Some(gpu) = gpu() else { return };
+    ok(gpu.check());
+    let written = "out[2u * i] = vec4<f32>(p, 1.0);";
+    assert!(SHADER.contains(written), "the shader writes each point where this test breaks it");
+    let broken = SHADER.replace(written, "out[2u * i] = vec4<f32>(0.0, 0.0, 0.0, 1.0);");
+    let wrong = ok(TessGpu::with_shader("wrong points", gpu.device.clone(), gpu.queue.clone(), &broken));
+    assert!(matches!(wrong.check(), Err(GpuError::Failed(_))));
+}
+
 #[test]
 fn plan_validation_matches_the_packing_refusals() {
     let plan = Plan { surfaces: vec![Surface::xy()], faces: vec![FacePlan { face: 7, surface: Some(0), ..Default::default() }] };
