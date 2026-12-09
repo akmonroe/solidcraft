@@ -66,9 +66,11 @@ for tool in java javac keytool zip unzip; do
 done
 
 version="$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' "$root/Cargo.toml" | head -n 1)"
-# 0.58.3 -> 58003; a pre-release (0.59.0-rc.1) counts as its release less nothing: same code.
+# 0.58.3, build 2 -> 5800302: the version, then the APK build of it (SC_ANDROID_BUILD in env.sh),
+# so a new APK of the same version installs over the last. A pre-release (0.59.0-rc.1) counts as
+# its release. Above 58003, the code the first APKs of 0.58.3 had.
 IFS=. read -r major minor patch <<<"${version%%-*}"
-version_code=$((major * 1000000 + minor * 1000 + ${patch:-0}))
+version_code=$(((major * 1000000 + minor * 1000 + ${patch:-0}) * 100 + SC_ANDROID_BUILD))
 package="${SC_ANDROID_PACKAGE:-io.tangencylabs.solidcraft}"
 profile_dir="$profile"
 [ "$profile" = dev ] && profile_dir=debug

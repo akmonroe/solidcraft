@@ -28,6 +28,9 @@ export SC_ANDROID_BUILD_TOOLS="35.0.0"
 export SC_ANDROID_NDK="29.0.14206865"
 # The emulator image the smoke test boots (scripts/android/emulator-smoke.sh).
 export SC_ANDROID_SYSTEM_IMAGE="system-images;android-35;default;x86_64"
+# The APK build of this version, the last part of its version code (build-apk.sh): one up for a
+# new APK of the same version, so Android installs it over the last; back to 1 for a new version.
+export SC_ANDROID_BUILD="2"
 
 export ANDROID_NDK_ROOT="$ANDROID_HOME/ndk/$SC_ANDROID_NDK"
 export ANDROID_NDK_HOME="$ANDROID_NDK_ROOT"

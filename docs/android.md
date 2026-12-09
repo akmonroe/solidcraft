@@ -61,7 +61,7 @@ graphics choice, the thread-local keys) are tested on the host: `cargo test -p s
 | | |
 |---|---|
 | Package | `io.tangencylabs.solidcraft` (`SC_ANDROID_PACKAGE` changes it) |
-| Version | the workspace's (`0.58.3`), version code `major·1000000 + minor·1000 + patch` |
+| Version | the workspace's (`0.58.3`), version code `(major·1000000 + minor·1000 + patch)·100 + build`, the APK build `SC_ANDROID_BUILD` in `env.sh` (5800302) |
 | minSdk / targetSdk | 26 (Android 8.0) / 35 (Android 15) |
 | ABIs | arm64-v8a; x86_64 with `--abi x86_64` or `all` |
 | Permissions | none (a test build: network, for its loopback control port) |
@@ -81,9 +81,10 @@ adb install -r target/android/solidcraft-0.58.3-android-arm64-v8a.apk
   Preferences › Pen › touchscreen navigation. A tap clicks, as a mouse click does.
 - **Typing.** A value picked with a finger (a dimension, a dialog's distance) gets SolidCraft's
   number pad instead of the system keyboard, so the keyboard doesn't cover the view; the pad's
-  Keyboard key hands the field to the system keyboard. A text field brings up the system keyboard
-  when it is tapped, and the app's layout makes room above it. A hardware keyboard types into
-  any field at once.
+  Keyboard key hands the field to the system keyboard. The first tap on a value selects it, so
+  what is typed replaces it; the next tap puts the caret where it lands. A text field brings up
+  the system keyboard when it is tapped, and the app's layout makes room above it. A hardware
+  keyboard types into any field at once.
 - **Pen.** The S Pen (or any stylus) is a pen, not a finger: it picks and selects while fingers
   move the view, and its tilt and pressure reach the app. The first pen offers Pencil mode (pen
   selection taps, palm rejection), as on the web app.
@@ -92,8 +93,34 @@ adb install -r target/android/solidcraft-0.58.3-android-arm64-v8a.apk
 - **Back** is Escape: it closes the system keyboard, the open menu, dialog or tool, and does
   nothing when nothing is open. Leave the app with Home or the app switcher.
 - **Interface scale.** The first start picks one for the screen, from 1 to 1.25 by its width in
-  points (1.25 on a 2112 × 1320 screen at 240 dpi); Preferences › Appearance › Interface scale
-  changes it.
+  points (1.25 on a 2112 × 1320 screen at 240 dpi), and 1.15 on a phone, where text then reads at
+  about 14 dp; Preferences › Appearance › Interface scale changes it. A phone that ran an earlier
+  build keeps the scale that build chose.
+
+### On a phone
+
+A window under 600 dp wide or under 480 dp tall (Android's compact window classes: a phone either
+way up, a narrow split screen, a foldable's outer screen) has the phone layout; a wider one has
+the tablet layout, exactly as before. The app decides every frame from the window's size, so
+turning the phone, resizing a split screen or unfolding switches at once, and the orientation is
+never locked.
+
+- The 3D view takes the whole window below the application bar, inside the system bars and the
+  camera cutout. The ribbon becomes a tool bar of 48 dp buttons along the bottom (down the left on
+  a phone on its side): the tab's most used tools, Finish Sketch while sketching, and More, a sheet
+  with every tool of every tab and the workspace menu.
+- The buttons at the view's top left open the Browser and History, and while sketching the sketch's
+  options, as drawers and sheets. A tap outside, a swipe on the drawer's title toward its edge, its
+  close button or Back closes one; starting a tool or a sketch closes it too.
+- A feature's editor (Extrude's distance, a sketch's plane) is a sheet along the bottom, which a
+  swipe down on its title folds to its title and OK and Cancel, so the model behind it can be picked;
+  on a phone on its side, a sheet at the right. Windows (Preferences, the confirmations) fit the
+  screen's width. While the system keyboard is up the tool bar gives it its room, and the layout
+  stays above the keyboard.
+- The navigation bar is left out (fingers move the view; Fit and the views are in the View tab),
+  and so are the status bar and docked panels other than these (the Assistant, the bill of
+  materials, the parts library, Render's and Drawing's panels). The panel layout itself is kept: a
+  wider window has it back as it was.
 
 ### Files
 
