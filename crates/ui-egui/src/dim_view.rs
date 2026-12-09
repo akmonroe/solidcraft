@@ -2399,10 +2399,19 @@ fn edit_box(app: &mut SolveApp, ctx: &egui::Context) {
                     if held {
                         r.request_focus();
                     }
+                    crate::scenario::publish_target("dim:edit", r.rect);
                     // A press into the field puts the caret where it landed; not the press that placed
-                    // or pinned the value, which began before the box sat there.
+                    // or pinned the value, which began before the box sat there. A finger's or a
+                    // pen's first press keeps the value selected, so what is typed next replaces it,
+                    // as a value field's first tap does (`touch_keyboard`).
                     let settled = e.shown == Some(anchor);
-                    e.owned |= settled && r.hovered() && ui.input(|i| i.pointer.any_pressed());
+                    let press = settled && r.hovered() && ui.input(|i| i.pointer.any_pressed());
+                    let by_hand = matches!(app.pointers.latest(), Some((crate::input_sources::Source::Touch | crate::input_sources::Source::Pen, _)));
+                    if press && by_hand && FIRST_TAP.get() != e.opened {
+                        FIRST_TAP.set(e.opened);
+                    } else {
+                        e.owned |= press;
+                    }
                     solidcraft_theme::TabAccent::number_focus(ui, &r);
                     if r.has_focus() {
                         e.selection = egui::TextEdit::load_state(ctx, id).and_then(|s| s.cursor.char_range());
@@ -2494,6 +2503,8 @@ fn edit_box(app: &mut SolveApp, ctx: &egui::Context) {
 thread_local! {
     /// The opening (`Edit::opened`) whose number pad gave way to the system keyboard.
     static PAD_OFF: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The opening a finger or a pen has pressed into once: its first press left the value selected.
+    static FIRST_TAP: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// Where the number pad was drawn last while it shows, and for which opening of the box.
     static PAD_AT: std::cell::Cell<Option<(u64, Rect)>> = const { std::cell::Cell::new(None) };
 }
