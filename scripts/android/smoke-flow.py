@@ -16,268 +16,24 @@ test APK installed (scripts/android/emulator-smoke.sh does it), `adb root` (an e
 without Google Play) and the image's own keyboard (LatinIME), whose keys it taps.
 """
 
-import json
 import os
-import re
-import secrets
-import subprocess
 import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from control import ADB, PACKAGE, adb, connect  # noqa: E402
+from control import PACKAGE, adb  # noqa: E402
+from device import DOCUMENTS_UI, Flow, download, sh  # noqa: E402
 from gestures import Touchscreen  # noqa: E402
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 OUT = os.path.join(ROOT, "target", "android", "smoke", "flow")
-ACTIVITY = f"{PACKAGE}/.SolidCraftActivity"
-DOCUMENTS_UI = "com.android.documentsui"
-
-
-def sh(*args):
-    return adb("shell", *args, capture=True, check=False) or ""
-
-
-class Recorder:
-    """The screen, in segments (screenrecord stops at three minutes), joined at the end."""
-
-    def __init__(self):
-        self.segments, self.proc, self.started = [], None, 0.0
-
-    def start(self):
-        name = f"/sdcard/flow-{len(self.segments):02d}.mp4"
-        self.segments.append(name)
-        self.proc = subprocess.Popen([ADB, "shell", "screenrecord", "--bit-rate", "6000000", "--time-limit", "170", name])
-        self.started = time.time()
-
-    def tick(self):
-        if self.proc and time.time() - self.started > 160:
-            self.stop_segment()
-            self.start()
-
-    def stop_segment(self):
-        sh("pkill", "-INT", "screenrecord")
-        if self.proc:
-            try:
-                self.proc.wait(timeout=15)
-            except subprocess.TimeoutExpired:
-                self.proc.kill()
-        time.sleep(1)
-
-    def finish(self, path):
-        self.stop_segment()
-        parts = []
-        for i, name in enumerate(self.segments):
-            local = os.path.join(OUT, f"segment-{i:02d}.mp4")
-            if adb("pull", name, local, check=False, capture=True) is not None and os.path.exists(local):
-                parts.append(local)
-            sh("rm", "-f", name)
-        if not parts:
-            return None
-        listing = os.path.join(OUT, "segments.txt")
-        with open(listing, "w") as f:
-            f.writelines(f"file '{p}'\n" for p in parts)
-        joined = subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", listing, "-c", "copy", path])
-        for p in parts + [listing]:
-            os.remove(p)
-        return path if joined.returncode == 0 else None
-
-
-class Flow:
-    def __init__(self):
-        os.makedirs(OUT, exist_ok=True)
-        self.token = secrets.token_hex(16)
-        # For a look at the app after a failed run: scripts/android/control.py TOKEN '{...}'.
-        with open(os.path.join(OUT, "control-token"), "w") as f:
-            f.write(self.token)
-        self.step = 0
-        self.control = None
-        self.scale = 1.0
-        self.results = []
-        self.recorder = Recorder()
-
-    # ---- the app -------------------------------------------------------------------------
-
-    def launch(self, fresh=False):
-        if fresh:
-            sh("pm", "clear", PACKAGE)
-        sh("am", "start", "-W", "-n", ACTIVITY, "--es", "control_token", self.token)
-        adb("forward", "tcp:7878", "tcp:7878", capture=True)
-        self.control = connect(self.token, tries=120)
-        self.wait_idle()
-        self.settle()
-
-    def settle(self, seconds=1.0):
-        time.sleep(seconds)
-        self.scale = self.pixels_per_point()
-
-    def pixels_per_point(self):
-        density = int(sh("wm", "density").split(":")[-1].strip())
-        zoom = float(self.control.call("ui.prefs", {}).get("ui_scale", 1.0))
-        return density / 160.0 * zoom
-
-    def inspect(self):
-        return self.control.call("ui.inspect")
-
-    def document(self):
-        return self.control.call("document.inspect")
-
-    def run(self, command, params=None):
-        return self.control.call("engine.execute", {"command": command, "params": params or {}})
-
-    def wait_idle(self, seconds=90):
-        end = time.time() + seconds
-        while time.time() < end:
-            inspect = self.inspect()
-            if not inspect.get("file_busy") and not inspect.get("file_picker_busy"):
-                return inspect
-            time.sleep(0.5)
-        raise RuntimeError("the app stayed busy")
-
-    def shot(self, name):
-        self.recorder.tick()
-        self.step += 1
-        path = os.path.join(OUT, f"{self.step:02d}-{name}.png")
-        with open(path, "wb") as f:
-            f.write(subprocess.run([ADB, "exec-out", "screencap", "-p"], check=True, capture_output=True).stdout)
-        print(f"  screenshot {os.path.basename(path)}")
-        return path
-
-    def check(self, what, ok, detail=""):
-        self.results.append({"check": what, "ok": bool(ok), "detail": str(detail)})
-        print(f"  {'ok  ' if ok else 'FAIL'} {what}{(': ' + str(detail)) if detail else ''}")
-        return ok
-
-    def top(self):
-        listing = sh("dumpsys", "activity", "activities")
-        found = re.search(r"topResumedActivity=ActivityRecord\{\S+ \S+ (\S+)/", listing)
-        return found.group(1) if found else ""
-
-    def wait_top(self, package, seconds=20):
-        end = time.time() + seconds
-        while time.time() < end:
-            if self.top() == package:
-                return True
-            time.sleep(0.5)
-        return False
-
-    def alive(self):
-        return bool(sh("pidof", PACKAGE).strip())
-
-    # ---- input ---------------------------------------------------------------------------
-
-    def px(self, point):
-        return int(round(point[0] * self.scale)), int(round(point[1] * self.scale))
-
-    def tap_px(self, x, y, pause=0.8):
-        sh("input", "tap", str(int(x)), str(int(y)))
-        time.sleep(pause)
-
-    def tap(self, point, pause=0.8):
-        self.tap_px(*self.px(point), pause=pause)
-
-    def key(self, code, pause=0.8):
-        sh("input", "keyevent", str(code))
-        time.sleep(pause)
-
-    def handle(self, name, seconds=20):
-        """Where a handle is once it stays put (a layout settles over a frame or two)."""
-        end, last = time.time() + seconds, None
-        while time.time() < end:
-            now = self.control.handles().get(name)
-            if now and now == last:
-                return now
-            last = now
-            time.sleep(0.4)
-        raise KeyError(f"no handle {name} on screen")
-
-    def tap_handle(self, name, pause=0.8):
-        self.tap(self.handle(name), pause=pause)
-
-    def at(self, **target):
-        return self.control.at(**target)
-
-    # ---- the system keyboard (LatinIME) and the document picker ----------------------------
-
-    def keyboard_shown(self):
-        return "mInputShown=true" in sh("dumpsys", "input_method")
-
-    def keyboard_frame(self):
-        found = re.search(r"touchable region=SkRegion\(\((\d+),(\d+),(\d+),(\d+)\)\)", sh("dumpsys", "window", "InputMethod"))
-        return tuple(int(v) for v in found.groups()) if found else None
-
-    def keyboard_type_digits(self, digits):
-        """Type digits and Enter on the keyboard's symbols layout: four rows (the app's field asks
-        for no suggestions, but a strip of them or of hints may sit above them); the digits are
-        the first row's first ten keys of eleven, Enter ends the second."""
-        frame = self.keyboard_frame()
-        if not frame:
-            return False
-        left, top, right, bottom = frame
-        rows = min(bottom - top, (right - left) * 0.26)
-        strip = bottom - top - rows
-        row = rows / 4
-        width = (right - left) / 11.1
-        at = lambda column, r: (left + (column + 0.5) * width, top + strip + (r + 0.5) * row)  # noqa: E731
-        self.tap_px(*at(0.0, 3), pause=0.8)  # ?123
-        for d in digits:
-            self.tap_px(*at((int(d) - 1) % 10, 0), pause=0.5)
-        self.tap_px(*at(9.77, 1), pause=1.2)  # Enter
-        return True
-
-    def ui_nodes(self):
-        sh("uiautomator", "dump", "/sdcard/ui.xml")
-        xml = sh("cat", "/sdcard/ui.xml")
-        nodes = []
-        for m in re.finditer(r'<node [^>]*?text="([^"]*)"[^>]*?class="([^"]*)"[^>]*?bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"', xml):
-            text, cls, x0, y0, x1, y1 = m.group(1), m.group(2), *map(int, m.groups()[2:])
-            nodes.append((text, cls, ((x0 + x1) // 2, (y0 + y1) // 2)))
-        return nodes
-
-    def picker_tap(self, text, seconds=15):
-        end = time.time() + seconds
-        while time.time() < end:
-            for node_text, _, center in self.ui_nodes():
-                if node_text.strip().lower() == text.lower():
-                    self.tap_px(*center, pause=1.5)
-                    return True
-            time.sleep(1)
-        return False
-
-    def picker_name(self, name):
-        for text, cls, center in self.ui_nodes():
-            if cls.endswith("EditText"):
-                self.tap_px(*center, pause=0.5)
-                self.key(123, pause=0.2)  # to the end
-                for _ in range(len(text) + 2):
-                    sh("input", "keyevent", "67")
-                sh("input", "text", name)
-                time.sleep(0.5)
-                self.key(111, pause=0.5)  # the keyboard away
-                return True
-        return False
-
-    def back_to_app(self, seconds=30):
-        ok = self.wait_top(PACKAGE, seconds)
-        if ok:
-            self.wait_idle()
-        return ok
-
-    def menu(self, *items):
-        self.tap_handle("appbar:file", pause=1.0)
-        for item in items:
-            self.tap_handle(f"menu:{item}", pause=1.0)
-
-
-def download(name):
-    return sh("ls", "-l", f"/sdcard/Download/{name}")
 
 
 def main():
     # Root first: adbd restarts for it, which would drop the control channel's forward later.
     adb("root", check=False, capture=True)
     adb("wait-for-device", check=False)
-    flow = Flow()
+    flow = Flow(OUT)
     sh("rm", "-f", "/sdcard/Download/Bracket.sc", "/sdcard/Download/Bracket.step", "/sdcard/Download/Bracket.stl")
     sh("settings", "put", "system", "accelerometer_rotation", "0")
     sh("settings", "put", "system", "user_rotation", "0")
@@ -499,8 +255,7 @@ def main():
     flow.check("no crash in the log", not fatal, fatal[:3])
     video = flow.recorder.finish(os.path.join(OUT, "flow.mp4"))
     print(f"  recording {video}")
-    with open(os.path.join(OUT, "results.json"), "w") as f:
-        json.dump(flow.results, f, indent=2)
+    flow.save_results()
     failed = [r for r in flow.results if not r["ok"]]
     print(f"{len(flow.results) - len(failed)} of {len(flow.results)} checks passed")
     return 1 if failed else 0

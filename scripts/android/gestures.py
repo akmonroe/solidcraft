@@ -8,6 +8,7 @@ device's multi-touch screen as Linux input events (protocol B), a frame every 16
 """
 
 import os
+import re
 import struct
 import subprocess
 import tempfile
@@ -27,8 +28,9 @@ def event(kind, code, value):
 
 
 class Touchscreen:
-    def __init__(self, node, max_x, max_y, width, height):
+    def __init__(self, node, max_x, max_y, width, height, rotation=0):
         self.node, self.max_x, self.max_y, self.width, self.height = node, max_x, max_y, width, height
+        self.rotation = rotation
 
     @staticmethod
     def find():
@@ -46,16 +48,25 @@ class Touchscreen:
                     ranges[axis] = int(line.split("max")[1].split(",")[0])
         if not node or "ABS_MT_POSITION_X" not in ranges:
             raise RuntimeError("no multi-touch screen found")
-        size = adb("shell", "wm", "size", capture=True).split(":")[-1].strip().split("x")
+        # The panel's whole range covers the display as it is laid out: an override's size
+        # (wm size WxH, listed last) when there is one.
+        size = adb("shell", "wm", "size", capture=True).strip().splitlines()[-1].split(":")[-1].strip().split("x")
         width, height = int(size[0]), int(size[1])
-        rotation = adb("shell", "dumpsys", "input", capture=True)
-        # The panel's range is in its natural orientation: a turned display swaps the sides.
-        if "SurfaceOrientation: 1" in rotation or "SurfaceOrientation: 3" in rotation:
-            width, height = height, width
-        return Touchscreen(node, ranges["ABS_MT_POSITION_X"], ranges["ABS_MT_POSITION_Y"], width, height)
+        found = re.search(r"SurfaceOrientation: (\d)", adb("shell", "dumpsys", "input", capture=True))
+        rotation = int(found.group(1)) if found else 0
+        return Touchscreen(node, ranges["ABS_MT_POSITION_X"], ranges["ABS_MT_POSITION_Y"], width, height, rotation)
 
     def scaled(self, x, y):
-        return int(x * self.max_x / max(self.width - 1, 1)), int(y * self.max_y / max(self.height - 1, 1))
+        """A point of the screen as the display shows it, in the panel's range: the panel's axes
+        are those of the display's natural orientation."""
+        w, h = self.width, self.height
+        if self.rotation == 1:
+            x, y = w - 1 - y, x
+        elif self.rotation == 2:
+            x, y = w - 1 - x, h - 1 - y
+        elif self.rotation == 3:
+            x, y = y, h - 1 - x
+        return int(x * self.max_x / max(w - 1, 1)), int(y * self.max_y / max(h - 1, 1))
 
     def play(self, frames):
         """Write each frame's events, one frame every FRAME_S, in one shell on the device."""
@@ -108,3 +119,13 @@ class Touchscreen:
             left.append((cx - half, cy))
             right.append((cx + half, cy))
         self.fingers([left, right])
+
+    def pan(self, center, delta, gap=300, steps=24):
+        """Two fingers `gap` pixels apart either side of `center`, moved together by `delta`."""
+        (cx, cy), (dx, dy) = center, delta
+        paths = [[], []]
+        for i in range(steps):
+            f = i / (steps - 1)
+            for side, path in zip((-1, 1), paths):
+                path.append((cx + side * gap / 2 + dx * f, cy + dy * f))
+        self.fingers(paths)
