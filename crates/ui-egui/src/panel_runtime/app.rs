@@ -1352,7 +1352,8 @@ impl crate::SolveApp {
             && (self.panel_content_frame.is_some() || self.panel_runtime.as_ref().is_some_and(|integration| integration.host.is_some()))
     }
     pub fn universal_panel_frame(&self) -> Option<&HostFrame> {
-        if self.view_windows.is_child() && !self.view_windows.painting_panels {
+        // The phone layout shows no docked panels: its drawers hold their content.
+        if (self.view_windows.is_child() && !self.view_windows.painting_panels) || self.phone.active() {
             return None;
         }
         self.panel_runtime
@@ -1836,6 +1837,7 @@ impl crate::SolveApp {
         );
         crate::timeline::follow_view_pick(self);
         crate::dialogs::sync_feature_edit(self);
+        let phone = self.phone.active() && !self.embedded;
         if cfg!(not(target_arch = "wasm32")) && self.preferences.agent_chat_popped {
             // Keep the previous embedded-window rect for hover shortcuts.
             // `show` owns geometry/lifecycle and also polls in this path.
@@ -1844,7 +1846,7 @@ impl crate::SolveApp {
             // The root Assistant panel is suppressed. Forget only presentation
             // geometry and placement, so a later pop uses the saved window place.
             crate::agent_chat::poll(self, ui.ctx());
-            if self.panel_runtime.as_ref().is_some_and(|integration| integration.production.is_some()) {
+            if !phone && self.panel_runtime.as_ref().is_some_and(|integration| integration.production.is_some()) {
                 crate::agent_chat::prepare_shared(self, ui.ctx());
             } else {
                 self.agent_chat.panel_rect = None;
@@ -1858,12 +1860,21 @@ impl crate::SolveApp {
         crate::review_pins::register(self);
         self.publish_tab_accent(ui.ctx());
         crate::browser::publish_row_prefs(self, ui.ctx());
-        let prepared = self.prepare_workspace_panels(ui, render_domain, true);
-        self.shell.content = Some(render_domain);
-        if render_domain.is_positive() && render_domain.is_finite() {
+        // The phone layout keeps the panel layout as it is and shows none of it: the view takes
+        // the room beside its tool bar, and drawers hold the panels' content.
+        let phone = phone.then(|| {
+            crate::panel_runtime::hide_app_host(self);
+            self.shell.cards.clear();
+            self.shell.status_bar = None;
+            crate::phone::prepare(self, ui.ctx(), render_domain)
+        });
+        let prepared = phone.is_none() && self.prepare_workspace_panels(ui, render_domain, true);
+        let scene_rect = phone.map_or(render_domain, |frame| frame.view);
+        self.shell.content = Some(scene_rect);
+        if scene_rect.is_positive() && scene_rect.is_finite() {
             crate::preview::update(self, ui.ctx());
-            let mut scene = ui.new_child(egui::UiBuilder::new().id_salt("universal_panel_viewport").max_rect(render_domain));
-            scene.set_clip_rect(scene.clip_rect().intersect(render_domain));
+            let mut scene = ui.new_child(egui::UiBuilder::new().id_salt("universal_panel_viewport").max_rect(scene_rect));
+            scene.set_clip_rect(scene.clip_rect().intersect(scene_rect));
             self.show_workspace(&mut scene);
         } else {
             self.viewport.rect = None;
@@ -1872,7 +1883,9 @@ impl crate::SolveApp {
         // Chrome paints and receives input above the full-domain scene. Its
         // measured rectangles affect usable space, never the camera projection.
         crate::status_bar::show(self, ui);
-        if !self.embedded {
+        if let Some(frame) = &phone {
+            crate::phone::chrome(self, ui, frame);
+        } else if !self.embedded {
             crate::toolbar::toolbar(self, ui);
         }
         crate::ui_kit::Container::new(ui.ctx(), crate::ui_kit::Surface::Viewport)
@@ -1915,7 +1928,10 @@ impl crate::SolveApp {
             crate::drawing_workspace::chrome(self, ui, render_domain);
         }
         crate::drawing_workspace::show_add_sheet(self, ui.ctx());
-        if self.panel_runtime.as_ref().is_some_and(|integration| integration.production.is_some()) && !self.preferences.agent_chat_popped {
+        if phone.is_none()
+            && self.panel_runtime.as_ref().is_some_and(|integration| integration.production.is_some())
+            && !self.preferences.agent_chat_popped
+        {
             crate::agent_chat::finish_shared(self, ui.ctx());
         }
     }

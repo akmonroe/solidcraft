@@ -456,6 +456,12 @@ impl Product {
     }
 }
 
+/// Whether the Browser, History and Sketch options have something to show now: the phone layout's
+/// drawers offer only those that do.
+pub(crate) fn phone_contents(app: &crate::SolveApp) -> [bool; 3] {
+    [Product::Browser, Product::History, Product::SketchOptions].map(|product| product.available(app))
+}
+
 #[derive(Clone)]
 pub(crate) struct PanelVisibilitySnapshot([bool; Product::ALL.len()]);
 

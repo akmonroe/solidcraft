@@ -6653,20 +6653,27 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let t = Tokens::get();
     let vp = crate::agent_chat::tool_space(app, crate::shell::content_rect(app, app.viewport.rect.unwrap_or_else(|| ctx.content_rect())));
     let placement = crate::shell::editor_space(app, vp);
-    let side = crate::frame::Side::Right;
+    // The phone layout's editors are sheets in a place of their own, which they are not dragged from.
+    let phone = crate::phone::editor_place(app);
+    let side = phone.as_ref().map_or(crate::frame::Side::Right, |place| place.side);
     let top = crate::shell::panel_top(app, placement, placement.bottom(), side);
     // Empty/hostile viewport geometry cannot provide a safe window rectangle.
     if !vp.is_finite() || !vp.is_positive() {
         app.dialog = Some(d);
         return;
     }
-    let drag_key = side.dialog_offset_key();
-    let moved = crate::frame::dock_offset_of(ctx, drag_key, d.opened);
-    let docked = egui::pos2(side.anchor_x(placement), top);
-    let drag_bounds = crate::shell::tool_drag_rect(app, vp);
-    // Endplate Connector's dialog ends above History (the shared bounds let a tool sheet cover it).
-    let drag_bounds = if matches!(d.kind, Kind::EndPlate(_)) { crate::shell::bottom_readout_rect(app, drag_bounds) } else { drag_bounds };
-    let anchor = crate::frame::offset_anchor(docked, moved, drag_bounds, side);
+    let drag_key = if phone.is_some() { "" } else { side.dialog_offset_key() };
+    let moved = if phone.is_some() { egui::Vec2::ZERO } else { crate::frame::dock_offset_of(ctx, drag_key, d.opened) };
+    let docked = phone.as_ref().map_or_else(|| egui::pos2(side.anchor_x(placement), top), |place| place.anchor);
+    let drag_bounds = match &phone {
+        Some(place) => place.viewport,
+        None => {
+            let bounds = crate::shell::tool_drag_rect(app, vp);
+            // Endplate Connector's dialog ends above History (the shared bounds let a tool sheet cover it).
+            if matches!(d.kind, Kind::EndPlate(_)) { crate::shell::bottom_readout_rect(app, bounds) } else { bounds }
+        }
+    };
+    let anchor = if phone.is_some() { docked } else { crate::frame::offset_anchor(docked, moved, drag_bounds, side) };
     let mut keep = true;
     let mut ok = false;
     let mut applied = false;
@@ -6748,7 +6755,13 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let sized = matches!(d.kind, Kind::Motion(crate::dialogs_motion::Mo::Configurations { .. })).then_some(CONFIGURATIONS_SIZE);
     let body_height = if weld { Some(vp.height()) } else { sized.as_ref().and_then(|size| size.height(ctx)) };
     let panel = panel.body_height(body_height);
-    let panel = if fixed_width {
+    let panel = if let Some(place) = &phone {
+        let panel = panel.width(place.width);
+        match place.sheet {
+            Some(height) => panel.bottom_sheet(height),
+            None => panel,
+        }
+    } else if fixed_width {
         panel.width(sized.as_ref().and_then(|size| size.width(ctx)).unwrap_or_else(|| card_width(&d)).min(max_width))
     } else {
         panel.width((card_width(&d) + label_grow).min(max_width)).grow_label(grow_key)
@@ -6828,7 +6841,8 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                     }),
                 )
             } else {
-                host.show(ui, manager.then_some(&mut collapsed), |ui| body(ui, &mut d))
+                // A phone's sheet folds to its title and actions, so the view behind it can be picked in.
+                host.show(ui, (manager || phone.is_some()).then_some(&mut collapsed), |ui| body(ui, &mut d))
             };
             if symbol_clicked {
                 crate::dialogs_weld::event(app, &mut d, crate::weld_panel::WeldPanelEvent::DefineSymbol);

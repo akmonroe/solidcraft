@@ -14772,7 +14772,8 @@ pub(crate) fn refresh_layout(app: &mut SolveApp, ctx: &egui::Context) {
                 });
                 return;
             };
-            let navigation = if app.ui.show_navigation_bar { crate::navigation_bar_view::measured(app, ctx, rect).rect } else { Rect::NOTHING };
+            let navigation =
+                if crate::phone::navigation_bar_shown(app) { crate::navigation_bar_view::measured(app, ctx, rect).rect } else { Rect::NOTHING };
             let orbit = crate::navigation_bar_view::canvas_caps(app).orbit;
             let (usable, full) = usable;
             let layout = if app.viewport.card {
@@ -14794,7 +14795,8 @@ pub(crate) fn refresh_layout(app: &mut SolveApp, ctx: &egui::Context) {
             app.viewport.layout = Some(layout.beneath(&full));
             return;
         }
-        let navigation = if app.ui.show_navigation_bar { crate::navigation_bar_view::measured(app, ctx, rect).rect } else { Rect::NOTHING };
+        let navigation =
+            if crate::phone::navigation_bar_shown(app) { crate::navigation_bar_view::measured(app, ctx, rect).rect } else { Rect::NOTHING };
         app.viewport.layout = Some(crate::viewport_layout::Layout::with_content(
             rect,
             rect,

@@ -331,6 +331,7 @@ pub mod pen_offer;
 pub(crate) mod pen_wheel;
 pub mod pencil;
 pub mod personal_sheet_rules;
+pub mod phone;
 pub(crate) mod pick_index;
 pub(crate) mod place_gizmo;
 mod plane_resize;
@@ -1259,6 +1260,8 @@ pub struct SolveApp {
     pub native_file_menu: bool,
     /// Where the application bar puts search, Report a bug and the version (set by the host).
     pub header: toolbar::HeaderLayout,
+    /// The phone layout and its drawers, while the host says the window is phone-sized.
+    pub(crate) phone: phone::State,
     /// Build bodies' display meshes on the CPU even where the GPU could (safe mode). Read by
     /// [`SolveApp::set_wgpu`].
     pub cpu_meshing: bool,
@@ -1640,6 +1643,7 @@ impl SolveApp {
             integrated_titlebar: false,
             native_file_menu: false,
             header: toolbar::HeaderLayout::DESKTOP,
+            phone: Default::default(),
             cpu_meshing: false,
             safe_graphics: false,
             graphics_probe_failed: false,
@@ -6254,6 +6258,17 @@ impl SolveApp {
         if view_tiles::focus_pressed(self) {
             ui.ctx().request_repaint();
         }
+    }
+
+    /// The host's word, every frame, on the phone layout ([`phone`]): whether the window is
+    /// phone-sized ([`phone::phone_sized`]), and whether the system keyboard is up over it.
+    pub fn set_phone_layout(&mut self, phone: bool, keyboard_up: bool) {
+        phone::set(self, phone, keyboard_up);
+    }
+
+    /// Whether the phone layout is on.
+    pub fn phone_layout(&self) -> bool {
+        self.phone.active()
     }
 
     /// Whether the host can close: queued view preferences have reached disk, or quitting has

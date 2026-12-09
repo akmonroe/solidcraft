@@ -441,15 +441,23 @@ pub struct FeatureWindow<'a> {
     id: Id,
     frame: Frame,
     open: Option<bool>,
+    sheet: bool,
 }
 
 impl<'a> FeatureWindow<'a> {
     pub fn new(window: egui::Window<'a>, id: Id, frame: Frame) -> Self {
-        Self { window, id, frame, open: None }
+        Self { window, id, frame, open: None, sheet: false }
     }
 
     pub fn fixed_size(mut self, size: egui::Vec2) -> Self {
         self.window = self.window.fixed_size(size);
+        self
+    }
+
+    /// A bottom sheet's window ([`crate::Panel::bottom_sheet`]): it remembers the height it was
+    /// shown at, which places it next frame.
+    pub(crate) fn sheet(mut self) -> Self {
+        self.sheet = true;
         self
     }
 
@@ -460,12 +468,17 @@ impl<'a> FeatureWindow<'a> {
     {
         let is_open = *open;
         let window: egui::Window<'open> = self.window;
-        FeatureWindow { window: window.open(open), id: self.id, frame: self.frame, open: Some(is_open) }
+        FeatureWindow { window: window.open(open), id: self.id, frame: self.frame, open: Some(is_open), sheet: self.sheet }
     }
 
     pub fn show<R>(self, ctx: &Context, body: impl FnOnce(&mut egui::Ui) -> R) -> Option<egui::InnerResponse<Option<R>>> {
         let background = Container::floating_card(Surface::Feature).background(ctx, self.frame);
-        self.show_background(ctx, background, body)
+        let (id, sheet) = (self.id, self.sheet);
+        let shown = self.show_background(ctx, background, body);
+        if sheet && let Some(shown) = &shown {
+            crate::panel::note_sheet_height(ctx, id, shown.response.rect.height());
+        }
+        shown
     }
 
     pub fn show_background<R>(
