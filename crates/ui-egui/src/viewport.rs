@@ -12009,8 +12009,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         // pan, #22063), not a click of its own. Under CATIA that holds for a right press made under
         // the middle button even when the middle comes up first (`right_chord`).
         let chord = right_chord || (ui.input(|i| i.pointer.middle_down()) && crate::prefs::nav_chord(app, crate::prefs::NavButton::Right).is_some());
-        // egui makes a finger held still a right-click; a held finger is Select Other's or a box's.
-        let finger_hold = crate::select_other::holding(app);
+        // egui makes a finger held still a right-click; a held finger is Select Other's or a box's,
+        // and fingers resting at the start of a pinch or a pan are the gesture's.
+        let finger_hold = crate::select_other::holding(app) || app.viewport.touch.several();
         // A pen's right-click opens the pen wheel as it presses, so a flick can pick on release.
         let pen_wheel = crate::pen_wheel::wants(app);
         if pen_wheel
