@@ -271,6 +271,73 @@ pub fn http_stream_fallback(http: HttpFn) -> HttpStreamFn {
     })
 }
 
+/// How long an SSE stream may wait for its first `data:` line before the request fails.
+pub const STREAM_FIRST_TOKEN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+/// How long an SSE stream may wait between consecutive lines before the request fails.
+pub const STREAM_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Reads `text/event-stream` lines from `reader`, calling `on_line` for each. Stops when `on_line`
+/// returns false, the stream ends, or a timeout fires. Uses a scoped reader thread so the HTTP
+/// body may borrow the response (ureq) without needing `'static`.
+pub fn read_sse_lines<R: std::io::Read + Send>(reader: R, on_line: &mut dyn FnMut(&str) -> bool) -> Result<(), String> {
+    use std::io::{BufRead, BufReader};
+    use std::sync::mpsc;
+    std::thread::scope(|scope| {
+        let (tx, rx) = mpsc::channel::<Result<Option<String>, String>>();
+        scope.spawn(move || {
+            let mut lines = BufReader::new(reader);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match lines.read_line(&mut line) {
+                    Ok(0) => {
+                        let _ = tx.send(Ok(None));
+                        break;
+                    }
+                    Ok(_) => {
+                        if tx.send(Ok(Some(line.clone()))).is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Err(e.to_string()));
+                        break;
+                    }
+                }
+            }
+        });
+        let started = std::time::Instant::now();
+        let mut got_line = false;
+        loop {
+            let limit = if got_line {
+                STREAM_IDLE_TIMEOUT
+            } else {
+                STREAM_FIRST_TOKEN_TIMEOUT.saturating_sub(started.elapsed())
+            };
+            if !got_line && limit.is_zero() {
+                return Err(tr!("ui.ai_stream_no_first_token").to_string());
+            }
+            match rx.recv_timeout(limit.max(std::time::Duration::from_millis(50))) {
+                Ok(Ok(None)) => break,
+                Ok(Ok(Some(s))) => {
+                    got_line = true;
+                    let trimmed = s.trim_end_matches(['\r', '\n']);
+                    if !on_line(trimmed) {
+                        break;
+                    }
+                }
+                Ok(Err(e)) => return Err(e),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) if got_line => {
+                    return Err(tr!("ui.ai_stream_idle").to_string());
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        Ok(())
+    })
+}
+
 /// The system keychain (the desktop host's), for API keys: never in the preferences.
 pub trait Secrets: Send + Sync {
     fn get(&self, id: &str) -> Result<Option<String>, String>;

@@ -1,4 +1,4 @@
-//! The API backend (desktop only): a model behind an endpoint SolidCraft talks to itself, either
+//! The API backend: a model behind an endpoint SolidCraft talks to itself, either
 //! OpenAI-compatible (Ollama, LM Studio, OpenAI, any URL the user gives) or Anthropic-compatible
 //! (the Anthropic Messages API, or an endpoint that speaks it). SolidCraft runs the tool loop
 //! itself, with the same tools the ACP agents get: it starts the same MCP server (`solidcraft-cli
@@ -20,6 +20,7 @@ use super::acp::ModelInfo;
 use super::agents::{Protocol, ServiceTier};
 use super::backend::{ChatBackend, Event, HttpFn, HttpRequest, HttpStreamFn, PromptPart, StartContext, ToolStatus, Usage};
 use super::process::{AgentProcess, FromAgent, ProcessHandle};
+use crate::ControlRequest;
 
 /// Longest tool result handed back to the model.
 const MAX_TOOL_TEXT: usize = 20_000;
@@ -55,6 +56,12 @@ const TOOL_IMAGE_FALLBACK_TEXT: &str = "[a picture of the view]";
 /// work and the user's answer, never a wait for the model, so a longer request timeout does not
 /// need a longer tool timeout.
 const TOOL_TIMEOUT: Duration = Duration::from_secs(330);
+/// At most this many steps in one in-process `batch` tool call.
+const IN_PROCESS_BATCH_CAP: usize = 25;
+/// At most this many tool calls answered from one model reply (in-process tool loop).
+const IN_PROCESS_TOOL_LOOP_CAP: usize = 25;
+/// Longest edge kept in `capture_view` PNGs handed back to the model.
+const CAPTURE_VIEW_LONG_SIDE: u32 = 1024;
 /// How often a waiting request or tool call looks at the cancel flag.
 const CANCEL_POLL: Duration = Duration::from_millis(40);
 /// The Anthropic Messages API requires `max_tokens`; it caps one answer, which is plenty for a
@@ -920,6 +927,8 @@ pub struct ApiConfig {
     pub name: String,
     pub protocol: Protocol,
     pub base_url: String,
+    /// Tried when the primary [`base_url`] cannot be reached ([`fallback_enabled`]).
+    pub alternate_base_url: String,
     pub model: String,
     pub key: Option<String>,
     pub allow_insecure_http: bool,
@@ -933,6 +942,32 @@ pub struct ApiConfig {
     /// retry only runs when no effort was chosen.
     pub reasoning_effort: String,
     pub openai_responses: bool,
+    /// Whether to try [`alternate_base_url`] after a connect-style failure.
+    pub fallback_enabled: bool,
+    /// After a successful geometry-changing in-process tool, capture the view for the model.
+    pub auto_attach_view: bool,
+}
+
+impl ApiConfig {
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn with_http(protocol: Protocol, base_url: &str, http: HttpFn) -> ApiConfig {
+        ApiConfig {
+            name: "Test".into(),
+            protocol,
+            base_url: base_url.into(),
+            alternate_base_url: String::new(),
+            model: "m".into(),
+            key: None,
+            allow_insecure_http: false,
+            http,
+            http_stream: None,
+            request_timeout_s: 300,
+            reasoning_effort: String::new(),
+            openai_responses: false,
+            fallback_enabled: true,
+            auto_attach_view: false,
+        }
+    }
 }
 
 enum Cmd {
@@ -973,10 +1008,15 @@ impl ApiBackend {
         let cancel = Arc::new(AtomicBool::new(false));
         let stop = cancel.clone();
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::from(ctx.wake);
+        let tool_cwd = ctx.cwd;
+        let tools_tx = ctx.tools;
         std::thread::spawn(move || {
             let mut w = Worker {
                 cfg,
                 mcp,
+                tools_tx,
+                tool_cwd,
+                tool_shot: 0,
                 next: 0,
                 tools: Vec::new(),
                 tool_names: Vec::new(),
@@ -1072,6 +1112,10 @@ impl Drop for ApiBackend {
 struct Worker {
     cfg: ApiConfig,
     mcp: Option<AgentProcess>,
+    /// In-process tool calls (Android and desktop without MCP).
+    tools_tx: Option<std::sync::mpsc::Sender<ControlRequest>>,
+    tool_cwd: std::path::PathBuf,
+    tool_shot: u64,
     next: u64,
     /// The MCP tools in the endpoint's own shape (function tools, or `input_schema` tools).
     tools: Vec<Value>,
@@ -1105,8 +1149,12 @@ impl Worker {
     }
 
     fn run(&mut self, cmds: Receiver<Cmd>) {
-        if let Err(e) = self.start_mcp() {
-            self.emit(Event::Error(e));
+        if self.mcp.is_some() {
+            if let Err(e) = self.start_mcp() {
+                self.emit(Event::Error(e));
+            }
+        } else if self.tools_tx.is_some() {
+            self.load_curated_tools();
         }
         self.emit(Event::ToolsAvailable(!self.tools.is_empty()));
         // PDFs go as documents, which the model reads with their drawings.
@@ -1224,16 +1272,118 @@ impl Worker {
     /// Lists the tools again, so a plugin installed, enabled or removed since the last turn is
     /// offered (or no longer offered) from the next turn on. Both lists change together.
     fn refresh_tools(&mut self) -> Result<(), String> {
-        if self.mcp.is_none() {
+        if self.mcp.is_some() {
+            let list = self.mcp_call("tools/list", json!({}))?;
+            self.tools = match self.cfg.protocol {
+                Protocol::OpenAi => openai_tools(&list),
+                Protocol::Anthropic => anthropic_tools(&list),
+            };
+            self.tool_names = tool_names(&list);
             return Ok(());
         }
-        let list = self.mcp_call("tools/list", json!({}))?;
-        self.tools = match self.cfg.protocol {
-            Protocol::OpenAi => openai_tools(&list),
-            Protocol::Anthropic => anthropic_tools(&list),
-        };
-        self.tool_names = tool_names(&list);
+        if self.tools_tx.is_some() {
+            self.load_curated_tools();
+        }
         Ok(())
+    }
+
+    fn load_curated_tools(&mut self) {
+        self.tools = curated_tools(self.cfg.protocol);
+        self.tool_names = curated_tool_names();
+    }
+
+    fn in_process_tools(&self) -> bool {
+        self.mcp.is_none() && self.tools_tx.is_some()
+    }
+
+    fn tool_loop_cap(&self) -> usize {
+        if self.in_process_tools() { IN_PROCESS_TOOL_LOOP_CAP } else { GO_MAX_TOOL_CALLS }
+    }
+
+    fn control_call(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        let tx = self.tools_tx.as_ref().ok_or_else(|| "no SolidCraft tools in this session".to_string())?;
+        let (req, rx) = ControlRequest::new(method, params);
+        tx.send(req).map_err(|_| "the SolidCraft tools channel closed".to_string())?;
+        let deadline = std::time::Instant::now() + TOOL_TIMEOUT;
+        loop {
+            if self.cancel.load(Ordering::Relaxed) {
+                return Err("cancelled by the user".into());
+            }
+            let left = deadline.saturating_duration_since(std::time::Instant::now()).min(CANCEL_POLL);
+            match rx.recv_timeout(left) {
+                Ok(reply) => {
+                    if reply.get("ok").and_then(Value::as_bool) == Some(true) {
+                        return Ok(reply.get("result").cloned().unwrap_or(Value::Null));
+                    }
+                    return Err(reply.get("error").and_then(Value::as_str).unwrap_or("error").to_string());
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) if std::time::Instant::now() < deadline => {}
+                Err(_) => return Err("the SolidCraft tools did not answer".into()),
+            }
+        }
+    }
+
+    fn run_tool(&mut self, name: &str, args: Value) -> ToolOutput {
+        if self.cancel.load(Ordering::Relaxed) {
+            return ToolOutput::plain("cancelled by the user".to_string(), true);
+        }
+        match name {
+            "capture_view" => self.capture_view_tool(args),
+            _ => match map_tool(name, &args) {
+                Ok((method, params)) => match self.control_call(&method, params) {
+                    Ok(result) => result_to_tool_output(&result, false),
+                    Err(e) => ToolOutput::plain(e, true),
+                },
+                Err(e) => ToolOutput::plain(e, true),
+            },
+        }
+    }
+
+    fn capture_view_tool(&mut self, args: Value) -> ToolOutput {
+        let a = match args.as_object() {
+            Some(o) => o,
+            None => return ToolOutput::plain("arguments must be an object".into(), true),
+        };
+        let view = a.get("view").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+        if let Some(v) = view
+            && v != "current"
+        {
+            if !STANDARD_VIEWS.contains(&v) {
+                return ToolOutput::plain(format!("`view` must be one of: current, {}", STANDARD_VIEWS.join(", ")), true);
+            }
+            if let Err(e) = self.control_call("ui.view", json!({"view": v})) {
+                return ToolOutput::plain(e, true);
+            }
+            if v != "fit" && v != "home" {
+                if let Err(e) = self.control_call("ui.view", json!({"view": "fit"})) {
+                    return ToolOutput::plain(e, true);
+                }
+            }
+        }
+        let (w, h) = capture_dimensions(CAPTURE_VIEW_LONG_SIDE);
+        self.tool_shot = self.tool_shot.wrapping_add(1);
+        let path = self.tool_cwd.join(format!("capture-{}.png", self.tool_shot));
+        let path_s = path.to_string_lossy().into_owned();
+        let render = match self.control_call("ui.render", json!({"path": path_s, "width": w, "height": h, "grid": false, "axes": false})) {
+            Ok(v) => v,
+            Err(e) => return ToolOutput::plain(e, true),
+        };
+        let png = match std::fs::read(&path) {
+            Ok(b) => b,
+            Err(e) => return ToolOutput::plain(format!("{path_s}: {e}"), true),
+        };
+        let _ = std::fs::remove_file(&path);
+        let png = match downscale_png_long_side(&png, CAPTURE_VIEW_LONG_SIDE) {
+            Ok(b) => b,
+            Err(e) => return ToolOutput::plain(e, true),
+        };
+        let mut info = render;
+        if let Some(obj) = info.as_object_mut() {
+            obj.insert("view".into(), json!(view.unwrap_or("current")));
+            obj.insert("width".into(), json!(w));
+            obj.insert("height".into(), json!(h));
+        }
+        tool_output_with_png(&info, &png)
     }
 
     fn turn(&mut self, parts: Vec<PromptPart>) {
@@ -1332,7 +1482,7 @@ impl Worker {
             // Anthropic takes every result of a round in one user message; OpenAI takes one
             // `tool` message per call.
             let mut results = Vec::new();
-            for c in reply.calls.iter().take(32) {
+            for c in reply.calls.iter().take(self.tool_loop_cap()) {
                 let args = c.arguments.clone().unwrap_or_else(|_| json!({}));
                 let title = tool_title(&c.name, &args);
                 let tool_id = format!("{}-{}", c.id, self.next);
@@ -1351,6 +1501,8 @@ impl Worker {
                     ToolOutput::plain(format!("Not run: {e}"), true)
                 } else if !self.tool_names.iter().any(|n| n == &c.name) {
                     ToolOutput::plain(format!("unknown tool `{}`", c.name), true)
+                } else if self.in_process_tools() {
+                    self.run_tool(&c.name, args)
                 } else {
                     // A plugin tool goes back by its MCP name, and through the same approval
                     // gate as every other call: the app asks before it runs.
@@ -1358,6 +1510,21 @@ impl Worker {
                         Ok(r) => extract_tool_output(&r),
                         Err(e) => ToolOutput::plain(e, true),
                     }
+                };
+                let output = if !output.failed
+                    && self.cfg.auto_attach_view
+                    && self.in_process_tools()
+                    && matches!(c.name.as_str(), "call_command" | "batch")
+                {
+                    // Geometry changed: hand the model a picture of the result (setting off by default).
+                    let shot = self.capture_view_tool(json!({"view": "current"}));
+                    if shot.failed {
+                        output
+                    } else {
+                        merge_tool_outputs(output, shot)
+                    }
+                } else {
+                    output
                 };
                 let shown = output.display_text();
                 self.emit(Event::Tool {
@@ -1745,18 +1912,57 @@ impl Worker {
     }
 
     fn post_headers_and_url(&self, accept_sse: bool) -> (String, Vec<(String, String)>) {
+        self.post_headers_for_base(&self.cfg.base_url, accept_sse)
+    }
+
+    fn post(&self, body: &Value) -> Result<(u16, Value), String> {
+        let (url, headers) = self.post_headers_and_url(false);
+        match self.post_to(url.clone(), headers.clone(), body) {
+            Ok(r) => Ok(r),
+            Err(e) if should_try_alternate_url(&e) => self
+                .post_alternate(body, &headers, false)
+                .map_err(|alt_err| if alt_err.is_empty() { e } else { format!("{e}\n{alt_err}") }),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn post_stream(&self, stream: &HttpStreamFn, kind: StreamKind, body: &Value) -> Result<StreamOutcome, String> {
+        let (url, headers) = self.post_headers_and_url(true);
+        let req = HttpRequest { method: "POST", url, headers: headers.clone(), body: Some(body.to_string().into_bytes()), timeout_s: self.limit_s() };
+        match self.send_stream(stream, kind, req) {
+            Ok(r) => Ok(r),
+            Err(e) if should_try_alternate_url(&e) => {
+                let alt = self.cfg.alternate_base_url.trim();
+                if self.cfg.fallback_enabled && !alt.is_empty() {
+                    let (url, headers) = self.post_headers_for_base(alt, true);
+                    let req = HttpRequest { method: "POST", url, headers, body: Some(body.to_string().into_bytes()), timeout_s: self.limit_s() };
+                    self.send_stream(stream, kind, req)
+                } else {
+                    Err(e)
+                }
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn post_alternate(&self, body: &Value, _headers: &[(String, String)], accept_sse: bool) -> Result<(u16, Value), String> {
+        let alt = self.cfg.alternate_base_url.trim();
+        if !self.cfg.fallback_enabled || alt.is_empty() {
+            return Err(String::new());
+        }
+        let (url, alt_headers) = self.post_headers_for_base(alt, accept_sse);
+        self.post_to(url, alt_headers, body).map_err(|e| format!("alternate URL failed: {e}"))
+    }
+
+    fn post_headers_for_base(&self, base_url: &str, accept_sse: bool) -> (String, Vec<(String, String)>) {
         let mut headers = vec![("Content-Type".to_string(), "application/json".to_string())];
         if accept_sse {
             headers.push(("Accept".to_string(), "text/event-stream, application/json".to_string()));
         }
-        let url = match self.cfg.protocol {
-            Protocol::OpenAi if self.uses_responses() => responses_url(&self.cfg.base_url),
-            Protocol::OpenAi => format!("{}/chat/completions", self.cfg.base_url),
-            Protocol::Anthropic => {
-                headers.push(("anthropic-version".to_string(), ANTHROPIC_VERSION.to_string()));
-                endpoint(&self.cfg.base_url, "messages")
-            }
-        };
+        let url = chat_endpoint_url(base_url, self.cfg.protocol, self.uses_responses());
+        if self.cfg.protocol == Protocol::Anthropic {
+            headers.push(("anthropic-version".to_string(), ANTHROPIC_VERSION.to_string()));
+        }
         if let Some(k) = &self.cfg.key {
             match self.cfg.protocol {
                 Protocol::OpenAi => headers.push(("Authorization".into(), format!("Bearer {k}"))),
@@ -1764,17 +1970,6 @@ impl Worker {
             }
         }
         (url, headers)
-    }
-
-    fn post(&self, body: &Value) -> Result<(u16, Value), String> {
-        let (url, headers) = self.post_headers_and_url(false);
-        self.post_to(url, headers, body)
-    }
-
-    fn post_stream(&self, stream: &HttpStreamFn, kind: StreamKind, body: &Value) -> Result<StreamOutcome, String> {
-        let (url, headers) = self.post_headers_and_url(true);
-        let req = HttpRequest { method: "POST", url, headers, body: Some(body.to_string().into_bytes()), timeout_s: self.limit_s() };
-        self.send_stream(stream, kind, req)
     }
 
     /// POST for one Go protocol attempt: its own URL, always the session header,
@@ -1916,15 +2111,219 @@ pub fn http_error(status: u16, body: &Value) -> String {
     let what = match status {
         401 | 403 => tr!("ui.ai_http_key"),
         404 => tr!("ui.ai_http_not_found"),
-        429 => tr!("ui.ai_http_busy"),
+        429 | 503 => tr!("ui.ai_http_busy"),
         413 => tr!("ui.ai_http_too_large"),
         _ => "",
     };
+    let queue = if matches!(status, 429 | 503) {
+        " (the server may only serve two requests at once; try again when a slot is free)"
+    } else {
+        ""
+    };
     format!(
-        "HTTP {status}{}{}",
+        "HTTP {status}{}{}{}",
         if what.is_empty() { String::new() } else { format!(": {what}") },
+        queue,
         if detail.is_empty() { String::new() } else { format!(" ({detail})") }
     )
+}
+
+fn chat_endpoint_url(base_url: &str, protocol: Protocol, responses: bool) -> String {
+    match protocol {
+        Protocol::OpenAi if responses => responses_url(base_url),
+        Protocol::OpenAi => format!("{}/chat/completions", base_url.trim_end_matches('/')),
+        Protocol::Anthropic => endpoint(base_url, "messages"),
+    }
+}
+
+fn should_try_alternate_url(err: &str) -> bool {
+    let e = err.to_ascii_lowercase();
+    e.contains("connection")
+        || e.contains("resolve")
+        || e.contains("refused")
+        || e.contains("unreachable")
+        || e.contains("timeout")
+        || e.contains("network")
+        || e.contains("dns")
+}
+
+const STANDARD_VIEWS: &[&str] = &["iso", "home", "front", "right", "top", "fit", "current"];
+
+const CURATED_TOOL_NAMES: &[&str] = &["call_command", "batch", "inspect_design", "list_features", "undo", "set_view", "capture_view"];
+
+fn curated_tool_names() -> Vec<String> {
+    CURATED_TOOL_NAMES.iter().map(|s| (*s).to_string()).collect()
+}
+
+fn curated_tools(protocol: Protocol) -> Vec<Value> {
+    let defs = curated_tool_definitions();
+    match protocol {
+        Protocol::OpenAi => defs,
+        Protocol::Anthropic => defs
+            .iter()
+            .filter_map(|t| {
+                let (name, desc, params) = go_fn_parts(t)?;
+                Some(go_shaped_tool(name, desc, params, "input_schema", None))
+            })
+            .collect(),
+    }
+}
+
+fn curated_tool_definitions() -> Vec<Value> {
+    vec![
+        json!({"type":"function","function":{
+            "name":"call_command",
+            "description":"Run a SolidCraft command by id with JSON params (checked by the engine).",
+            "parameters":{"type":"object","properties":{
+                "id":{"type":"string","description":"Command id, e.g. solid.box"},
+                "params":{"type":"object","description":"Command parameters"}
+            },"required":["id"]}
+        }}),
+        json!({"type":"function","function":{
+            "name":"batch",
+            "description":"Run engine commands in order; rolls back on failure unless rollback is false.",
+            "parameters":{"type":"object","properties":{
+                "commands":{"type":"array","items":{"type":"object","properties":{
+                    "command":{"type":"string"},"params":{"type":"object"}
+                },"required":["command"]}},
+                "rollback":{"type":"boolean"}
+            }}
+        }}),
+        json!({"type":"function","function":{
+            "name":"inspect_design",
+            "description":"Inspect the open design (timeline, bodies, measure).",
+            "parameters":{"type":"object","properties":{
+                "measure":{"type":"boolean"},
+                "timeline":{"type":"boolean"},
+                "bodies":{"type":"boolean"}
+            }}
+        }}),
+        json!({"type":"function","function":{
+            "name":"list_features",
+            "description":"List timeline features (summary).",
+            "parameters":{"type":"object","properties":{}}
+        }}),
+        json!({"type":"function","function":{
+            "name":"undo",
+            "description":"Undo the last change.",
+            "parameters":{"type":"object","properties":{}}
+        }}),
+        json!({"type":"function","function":{
+            "name":"set_view",
+            "description":"Turn the camera to a standard view.",
+            "parameters":{"type":"object","properties":{
+                "view":{"type":"string","enum":["iso","top","front","right","home","fit","current"]}
+            },"required":["view"]}
+        }}),
+        json!({"type":"function","function":{
+            "name":"capture_view",
+            "description":"Set the view if needed, render a PNG of the model, and return it with sizes.",
+            "parameters":{"type":"object","properties":{
+                "view":{"type":"string","enum":["iso","top","front","right","current"]}
+            }}
+        }}),
+    ]
+}
+
+/// Maps a curated tool name to a control `method` and `params`.
+pub fn map_tool(name: &str, args: &Value) -> Result<(String, Value), String> {
+    let a = args.as_object().ok_or("arguments must be an object")?;
+    match name {
+        "call_command" => {
+            let id = a.get("id").and_then(Value::as_str).ok_or("`id` is required")?.trim();
+            if id.is_empty() {
+                return Err("`id` is required".into());
+            }
+            let params = a.get("params").cloned().filter(Value::is_object).unwrap_or(json!({}));
+            Ok((
+                "engine.execute".into(),
+                json!({"command": id, "params": params, "verbose": false}),
+            ))
+        }
+        "batch" => {
+            let commands = a.get("commands").and_then(Value::as_array).ok_or("`commands` must be a list")?;
+            if commands.is_empty() {
+                return Err("`commands` must not be empty".into());
+            }
+            if commands.len() > IN_PROCESS_BATCH_CAP {
+                return Err(format!("at most {IN_PROCESS_BATCH_CAP} commands in one batch"));
+            }
+            let rollback = a.get("rollback").and_then(Value::as_bool).unwrap_or(true);
+            Ok(("engine.batch".into(), json!({"commands": commands, "rollback": rollback, "verbose": false})))
+        }
+        "inspect_design" => {
+            let measure = a.get("measure").and_then(Value::as_bool).unwrap_or(true);
+            let mut p = Map::new();
+            p.insert("measure".into(), json!(measure));
+            if let Some(v) = a.get("timeline").filter(|v| !v.is_null()) {
+                p.insert("timeline".into(), v.clone());
+            }
+            if let Some(v) = a.get("bodies").filter(|v| !v.is_null()) {
+                p.insert("bodies".into(), v.clone());
+            }
+            Ok(("document.inspect".into(), Value::Object(p)))
+        }
+        "list_features" => Ok(("document.inspect".into(), json!({"measure": false, "timeline": "summary", "bodies": false}))),
+        "undo" => Ok(("engine.execute".into(), json!({"command": "edit.undo", "params": {}}))),
+        "set_view" => {
+            let view = a.get("view").and_then(Value::as_str).ok_or("`view` is required")?.trim();
+            if !STANDARD_VIEWS.contains(&view) {
+                return Err(format!("unknown view `{view}`"));
+            }
+            Ok(("ui.view".into(), json!({"view": view})))
+        }
+        _ => Err(format!("unknown tool `{name}`")),
+    }
+}
+
+fn result_to_tool_output(result: &Value, failed: bool) -> ToolOutput {
+    let text = serde_json::to_string_pretty(result).unwrap_or_else(|_| result.to_string());
+    ToolOutput::plain(text, failed)
+}
+
+fn tool_output_with_png(info: &Value, png: &[u8]) -> ToolOutput {
+    let text = serde_json::to_string_pretty(info).unwrap_or_else(|_| info.to_string());
+    let data_base64 = super::backend::base64(png);
+    if validated_tool_image("image/png", &data_base64).is_none() {
+        return ToolOutput::plain(format!("{text}\n(render produced an invalid PNG)"), true);
+    }
+    ToolOutput {
+        text,
+        images: vec![ToolImage { mime_type: "image/png".into(), data_base64 }],
+        failed: false,
+    }
+}
+
+fn capture_dimensions(long_side: u32) -> (u32, u32) {
+    let (w, h) = (960u32, 600u32);
+    let max = w.max(h);
+    if max <= long_side {
+        (w, h)
+    } else {
+        let scale = f64::from(long_side) / f64::from(max);
+        let nw = (f64::from(w) * scale).round().max(16.0) as u32;
+        let nh = (f64::from(h) * scale).round().max(16.0) as u32;
+        (nw, nh)
+    }
+}
+
+fn downscale_png_long_side(png: &[u8], long_side: u32) -> Result<Vec<u8>, String> {
+    let img = image::load_from_memory(png).map_err(|e| e.to_string())?;
+    let (w, h) = (img.width(), img.height());
+    let max = w.max(h);
+    let out = if max <= long_side {
+        img.to_rgba8()
+    } else {
+        let scale = f64::from(long_side) / f64::from(max);
+        let nw = (f64::from(w) * scale).round().max(1.0) as u32;
+        let nh = (f64::from(h) * scale).round().max(1.0) as u32;
+        image::imageops::resize(&img.to_rgba8(), nw, nh, image::imageops::FilterType::Triangle)
+    };
+    let mut bytes = Vec::new();
+    let mut cursor = std::io::Cursor::new(&mut bytes);
+    image::write_buffer_with_format(&mut cursor, out.as_raw(), out.width(), out.height(), image::ColorType::Rgba8, image::ImageFormat::Png)
+        .map_err(|e| e.to_string())?;
+    Ok(bytes)
 }
 
 /// A tool call's arguments as an object: the JSON text a model sends (or an object, for servers
@@ -3029,6 +3428,20 @@ impl ToolOutput {
     }
 }
 
+/// Keep the tool's text and append a view capture's images (auto-attach after geometry).
+fn merge_tool_outputs(mut primary: ToolOutput, shot: ToolOutput) -> ToolOutput {
+    if !shot.text.is_empty() {
+        if primary.text.is_empty() {
+            primary.text = shot.text;
+        } else {
+            primary.text = format!("{}\n{}", primary.text, shot.text);
+        }
+    }
+    primary.images.extend(shot.images);
+    primary.failed |= shot.failed;
+    primary
+}
+
 fn base64_digit(b: u8) -> Option<u8> {
     match b {
         b'A'..=b'Z' => Some(b - b'A'),
@@ -3195,6 +3608,12 @@ fn extract_tool_output(r: &Value) -> ToolOutput {
 /// What a tool call card says: the tool and, for `execute` and `batch`, the commands.
 fn tool_title(name: &str, args: &Value) -> String {
     match name {
+        "call_command" => format!("call_command: {}", args.get("id").and_then(Value::as_str).unwrap_or("?")),
+        "capture_view" => {
+            let v = args.get("view").and_then(Value::as_str).unwrap_or("current");
+            format!("capture_view: {v}")
+        }
+        "set_view" => format!("set_view: {}", args.get("view").and_then(Value::as_str).unwrap_or("?")),
         "execute" => format!("execute: {}", args.get("command").and_then(Value::as_str).unwrap_or("?")),
         "batch" => {
             let ids: Vec<&str> = args
@@ -3496,6 +3915,9 @@ mod tests {
             name: "Test".into(),
             protocol: Protocol::OpenAi,
             base_url: "http://localhost:1/v1".into(),
+            alternate_base_url: String::new(),
+            fallback_enabled: true,
+            auto_attach_view: false,
             model: "m".into(),
             allow_insecure_http: false,
             key: None,
@@ -3550,6 +3972,9 @@ mod tests {
             name: "Test".into(),
             protocol: Protocol::OpenAi,
             base_url: "http://localhost:1/v1".into(),
+            alternate_base_url: String::new(),
+            fallback_enabled: true,
+            auto_attach_view: false,
             model: "m".into(),
             allow_insecure_http: false,
             key: None,
@@ -3615,6 +4040,9 @@ mod tests {
             name: "Test".into(),
             protocol: Protocol::OpenAi,
             base_url: "http://localhost:1/v1".into(),
+            alternate_base_url: String::new(),
+            fallback_enabled: true,
+            auto_attach_view: false,
             model: "m".into(),
             allow_insecure_http: false,
             key: None,
@@ -3692,6 +4120,9 @@ mod tests {
             name: "Test".into(),
             protocol: Protocol::OpenAi,
             base_url: "http://localhost:1/v1".into(),
+            alternate_base_url: String::new(),
+            fallback_enabled: true,
+            auto_attach_view: false,
             model: "m".into(),
             allow_insecure_http: false,
             key: None,
@@ -3746,6 +4177,9 @@ mod tests {
             name: "Test".into(),
             protocol: Protocol::OpenAi,
             base_url: "http://localhost:1/v1".into(),
+            alternate_base_url: String::new(),
+            fallback_enabled: true,
+            auto_attach_view: false,
             model: "local".into(),
             allow_insecure_http: false,
             key: None,
@@ -3800,6 +4234,9 @@ mod tests {
                 name: "Test".into(),
                 protocol: Protocol::OpenAi,
                 base_url: base_url.into(),
+                alternate_base_url: String::new(),
+                fallback_enabled: true,
+            auto_attach_view: false,
                 model: "model".into(),
                 key: None,
                 allow_insecure_http: false,
@@ -3914,19 +4351,9 @@ mod tests {
     }
 
     fn go_cfg(model: &str, http: HttpFn) -> ApiConfig {
-        ApiConfig {
-            name: "Test".into(),
-            protocol: Protocol::OpenAi,
-            base_url: "https://opencode.ai/inference/go/v1".into(),
-            model: model.into(),
-            allow_insecure_http: false,
-            key: None,
-            http,
-            http_stream: None,
-            request_timeout_s: 300,
-            reasoning_effort: String::new(),
-            openai_responses: false,
-        }
+        let mut c = ApiConfig::with_http(Protocol::OpenAi, "https://opencode.ai/inference/go/v1", http);
+        c.model = model.into();
+        c
     }
 
     fn go_ctx() -> StartContext {
@@ -3995,6 +4422,9 @@ mod tests {
             name: "Test".into(),
             protocol: Protocol::OpenAi,
             base_url: "https://api.openai.com/v1".into(),
+            alternate_base_url: String::new(),
+            fallback_enabled: true,
+            auto_attach_view: false,
             model: "muse-spark-1.3-contributor".into(),
             allow_insecure_http: false,
             key: None,
@@ -4317,6 +4747,9 @@ mod tests {
             name: "Test".into(),
             protocol: Protocol::OpenAi,
             base_url: "http://localhost:1/v1".into(),
+            alternate_base_url: String::new(),
+            fallback_enabled: true,
+            auto_attach_view: false,
             model: "m".into(),
             allow_insecure_http: false,
             key: None,
@@ -4373,6 +4806,9 @@ mod tests {
             name: "Test".into(),
             protocol: Protocol::OpenAi,
             base_url: "http://localhost:1/v1".into(),
+            alternate_base_url: String::new(),
+            fallback_enabled: true,
+            auto_attach_view: false,
             model: "local".into(),
             allow_insecure_http: false,
             key: None,
@@ -4519,6 +4955,9 @@ mod tests {
             name: "Test".into(),
             protocol: Protocol::OpenAi,
             base_url: "http://localhost:1/v1".into(),
+            alternate_base_url: String::new(),
+            fallback_enabled: true,
+            auto_attach_view: false,
             model: "m".into(),
             allow_insecure_http: false,
             key: None,
@@ -4559,18 +4998,12 @@ mod tests {
         });
         assert!(test_endpoint(&http, "http://10.0.0.2:11434/v1", Some("k"), "m", false).is_err());
         assert!(model_list(&http, "http://10.0.0.2:11434/v1", Some("k"), false).is_err());
-        let config = |allow_insecure_http, protocol| ApiConfig {
-            name: "x".into(),
-            protocol,
-            base_url: "http://10.0.0.2/v1".into(),
-            model: "m".into(),
-            allow_insecure_http,
-            key: Some("k".into()),
-            http: http.clone(),
-            http_stream: None,
-            request_timeout_s: 300,
-            reasoning_effort: String::new(),
-            openai_responses: false,
+        let config = |allow_insecure_http, protocol| {
+            let mut c = ApiConfig::with_http(protocol, "http://10.0.0.2/v1", http.clone());
+            c.name = "x".into();
+            c.allow_insecure_http = allow_insecure_http;
+            c.key = Some("k".into());
+            c
         };
         let context = || StartContext { cwd: std::env::temp_dir(), bridge: None, tools: None, wake: Box::new(|| {}) };
         assert!(ApiBackend::start(config(false, Protocol::OpenAi), context()).is_err());
@@ -4609,6 +5042,9 @@ mod tests {
             name: "Test".into(),
             protocol: Protocol::OpenAi,
             base_url: "http://localhost:1/v1".into(),
+            alternate_base_url: String::new(),
+            fallback_enabled: true,
+            auto_attach_view: false,
             model: "m".into(),
             allow_insecure_http: false,
             key: Some("sk-secret".into()),
@@ -4622,6 +5058,9 @@ mod tests {
         let w = Worker {
             cfg,
             mcp: None,
+            tools_tx: None,
+            tool_cwd: std::env::temp_dir(),
+            tool_shot: 0,
             next: 0,
             tools: vec![json!({"type": "function", "function": {"name": "measure"}})],
             tool_names: vec!["measure".into()],
@@ -4923,6 +5362,9 @@ mod tests {
             name: "Test".into(),
             protocol: Protocol::Anthropic,
             base_url: "http://localhost:1".into(),
+            alternate_base_url: String::new(),
+            fallback_enabled: true,
+            auto_attach_view: false,
             model: "m".into(),
             allow_insecure_http: false,
             key: Some("sk-secret".into()),
@@ -4976,6 +5418,9 @@ mod tests {
             name: "Test".into(),
             protocol: Protocol::Anthropic,
             base_url: "http://localhost:1".into(),
+            alternate_base_url: String::new(),
+            fallback_enabled: true,
+            auto_attach_view: false,
             model: "m".into(),
             allow_insecure_http: false,
             key: Some("sk-secret".into()),
@@ -5030,6 +5475,9 @@ mod tests {
             name: "Test".into(),
             protocol: Protocol::Anthropic,
             base_url: "http://localhost:1".into(),
+            alternate_base_url: String::new(),
+            fallback_enabled: true,
+            auto_attach_view: false,
             model: "m".into(),
             allow_insecure_http: false,
             key: Some("sk-secret".into()),
@@ -5096,6 +5544,9 @@ mod tests {
             name: "Test".into(),
             protocol: Protocol::Anthropic,
             base_url: "http://localhost:1".into(),
+            alternate_base_url: String::new(),
+            fallback_enabled: true,
+            auto_attach_view: false,
             model: "m".into(),
             allow_insecure_http: false,
             key: Some("sk-secret".into()),
@@ -5368,6 +5819,9 @@ mod tests {
             name: "StreamTest".into(),
             protocol: Protocol::OpenAi,
             base_url: "http://localhost:1/v1".into(),
+            alternate_base_url: String::new(),
+            fallback_enabled: true,
+            auto_attach_view: false,
             model: "m".into(),
             allow_insecure_http: false,
             key: None,
@@ -5427,6 +5881,9 @@ mod tests {
             name: "CancelStream".into(),
             protocol: Protocol::OpenAi,
             base_url: "http://localhost:1/v1".into(),
+            alternate_base_url: String::new(),
+            fallback_enabled: true,
+            auto_attach_view: false,
             model: "m".into(),
             allow_insecure_http: false,
             key: None,
@@ -5749,6 +6206,9 @@ mod tests {
                 name: "CacheTest".into(),
                 protocol,
                 base_url: base_url.into(),
+                alternate_base_url: String::new(),
+                fallback_enabled: true,
+            auto_attach_view: false,
                 model: model.into(),
                 allow_insecure_http: false,
                 key: Some("sk-k".into()),
@@ -5803,6 +6263,9 @@ mod tests {
             name: "FallbackTest".into(),
             protocol: Protocol::OpenAi,
             base_url: "https://openrouter.ai/api/v1".into(),
+            alternate_base_url: String::new(),
+            fallback_enabled: true,
+            auto_attach_view: false,
             model: "anthropic/claude-haiku-5.5".into(),
             allow_insecure_http: false,
             key: Some("sk-k".into()),
@@ -5868,6 +6331,9 @@ mod tests {
             name: "StreamCacheTest".into(),
             protocol: Protocol::Anthropic,
             base_url: "https://api.anthropic.com/v1".into(),
+            alternate_base_url: String::new(),
+            fallback_enabled: true,
+            auto_attach_view: false,
             model: "claude-sonnet-4-6".into(),
             allow_insecure_http: false,
             key: Some("sk-k".into()),
@@ -5891,5 +6357,24 @@ mod tests {
         assert_eq!(sent[0]["cache_control"], json!({"type": "ephemeral"}));
         assert!(sent[1].get("cache_control").is_none());
         assert!(sent[2].get("cache_control").is_none());
+    }
+
+    #[test]
+    fn curated_in_process_tools_are_nonempty() {
+        let names = super::curated_tool_names();
+        assert!(!names.is_empty());
+        assert!(names.iter().any(|n| n == "call_command"));
+        assert!(names.iter().any(|n| n == "capture_view"));
+        let tools = super::curated_tools(Protocol::OpenAi);
+        assert_eq!(tools.len(), names.len());
+    }
+
+    #[test]
+    fn map_tool_rejects_unknown_and_bad_arguments() {
+        assert!(super::map_tool("nope", &json!({})).is_err());
+        assert!(super::map_tool("call_command", &json!("text")).is_err());
+        assert!(super::map_tool("call_command", &json!({})).is_err());
+        let ok = super::map_tool("undo", &json!({})).unwrap();
+        assert_eq!(ok.0, "engine.execute");
     }
 }

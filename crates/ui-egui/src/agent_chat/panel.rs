@@ -183,8 +183,15 @@ pub fn run(app: &mut SolveApp, ctx: &egui::Context, action: PanelAction) {
             }
         }
         PanelAction::AnswerPermission(n, option) => answer_permission(app, n, option.as_deref()),
-        PanelAction::Approve(id, allow) => approve(app, id, allow),
-        PanelAction::ApproveAlways(id) => approve_always(app, id),
+        PanelAction::Approve(id, allow) => {
+            approve(app, id, allow);
+            // Run the approved request this frame so capture_view gets its PNG in the same turn.
+            app.drain_control_now(ctx);
+        }
+        PanelAction::ApproveAlways(id) => {
+            approve_always(app, id);
+            app.drain_control_now(ctx);
+        }
         PanelAction::SetPermission { agent: Some(id), mode } => {
             app.preferences.agent_permissions.insert(id, mode);
         }
@@ -434,6 +441,16 @@ pub fn reveal(app: &mut SolveApp) {
 /// [`toggle`], or with `only_show` [`reveal`]: what the button does, but never hiding the panel.
 fn toggle_or_reveal(app: &mut SolveApp, only_show: bool) {
     use solidcraft_engine::panels::{LayoutAction, Mutation};
+
+    if app.phone.active() && super::shown(app) && !app.preferences.agent_chat_popped {
+        let drawer = crate::phone::Drawer::Assistant;
+        if only_show {
+            crate::phone::reveal(app, drawer);
+        } else {
+            crate::phone::toggle(app, drawer);
+        }
+        return;
+    }
 
     let shared = app.panel_runtime().filter(|_| !app.preferences.agent_chat_popped).and_then(|runtime| {
         let layout = runtime.layout().layout();

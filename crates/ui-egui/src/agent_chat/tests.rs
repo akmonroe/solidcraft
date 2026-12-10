@@ -9117,6 +9117,10 @@ fn undo_card_records_turn_diff_summary_and_exposes_it_in_status() {
     assert_eq!(after_undo["items"][n]["undone"], json!(true));
     assert_eq!(after_undo["items"][n]["summary"], json!(summary));
 
+    app.run("edit.redo", json!({})).expect("redo");
+    let after_redo = status(&app);
+    assert_eq!(after_redo["items"][n]["undone"], json!(false), "Redo clears the (undone) label");
+
     // A no-change turn records no `Item::Changes`.
     let before_count = app.agent_chat.items.len();
     app.agent_chat.state = Some(State::Busy);

@@ -77,3 +77,8 @@ winit = { version = "0.30", default-features = false, features = ["android-nativ
 jni = "0.22"
 # `__android_log_write` for logcat (src/logcat.rs). Already in the tree through android-activity.
 ndk-sys = "0.6"
+# Agent chat API agents (docs/agent-chat.md): HTTPS via rustls + webpki-roots. The platform
+# verifier needs a JNI/Kotlin init and a bundled AAR the no-Gradle APK build does not ship, so
+# Android uses Mozilla's root store instead (avoids "Expect rustls-platform-verifier to be initialized").
+ureq = { version = "3.4", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }

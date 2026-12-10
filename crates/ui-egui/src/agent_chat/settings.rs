@@ -27,6 +27,8 @@ pub struct AddState {
     pub preset: usize,
     pub protocol: Protocol,
     pub base_url: String,
+    /// Tried when the base URL cannot be reached (OpenAI-compatible endpoints).
+    pub alternate_base_url: String,
     pub model: String,
     pub key: String,
     /// Seconds one model request may take.
@@ -371,6 +373,8 @@ fn capability_warning(model: &str, tools: Option<bool>) -> Option<String> {
 
 /// Open the Add agent dialog.
 pub fn open_add(app: &mut SolveApp) {
+    // Close the phone Assistant sheet so the modal Add card is not covered by its title strip.
+    crate::phone::close(app);
     let preset = agents::OPENAI_PRESETS.first();
     app.agent_chat.settings.add = Some(AddState {
         base_url: preset.map(|p| p.base_url.to_string()).unwrap_or_default(),
@@ -408,6 +412,7 @@ pub fn open_edit(app: &mut SolveApp, id: &str) -> bool {
         s.protocol = protocol;
         s.preset = preset.unwrap_or(presets.len());
         s.base_url = c.base_url.clone();
+        s.alternate_base_url = c.alternate_base_url.clone();
         s.model = c.model.clone();
         s.saved_key = c.key;
         s.insecure_http_url = c.allow_insecure_http.then(|| c.base_url.clone());
@@ -797,6 +802,21 @@ fn panel_section(app: &mut SolveApp, ui: &mut egui::Ui) {
                 let response = ui_kit::checkbox(ui, tr!("ui.agent_thinking_folded"), &mut app.preferences.agent_thinking_folded)
                     .backing_on_hover_text(tr!("ui.agent_thinking_folded_note"));
                 solidcraft_ui_registry::publish_handle("prefs:agent_thinking_folded", response.rect.center());
+            });
+            ui_kit::row(ui, "", |ui| {
+                let response = ui_kit::checkbox(ui, tr!("ui.agent_fallback_profile"), &mut app.preferences.agent_fallback_profile)
+                    .backing_on_hover_text(tr!("ui.agent_fallback_profile_note"));
+                solidcraft_ui_registry::publish_handle("prefs:agent_fallback_profile", response.rect.center());
+            });
+            ui_kit::row(ui, "", |ui| {
+                let response = ui_kit::checkbox(ui, tr!("ui.agent_allow_captures"), &mut app.preferences.agent_allow_captures)
+                    .backing_on_hover_text(tr!("ui.agent_allow_captures_note"));
+                solidcraft_ui_registry::publish_handle("prefs:agent_allow_captures", response.rect.center());
+            });
+            ui_kit::row(ui, "", |ui| {
+                let response = ui_kit::checkbox(ui, tr!("ui.agent_auto_attach_view"), &mut app.preferences.agent_auto_attach_view)
+                    .backing_on_hover_text(tr!("ui.agent_auto_attach_view_note"));
+                solidcraft_ui_registry::publish_handle("prefs:agent_auto_attach_view", response.rect.center());
             });
             let locked = app.policy.locks("agent_chat_turn_limit");
             ui_kit::row(ui, tr!("ui.agent_chat_turn_limit"), |ui| {
@@ -1592,9 +1612,11 @@ pub fn dialog(app: &mut SolveApp, ctx: &egui::Context) {
     // Editing keeps the agent's kind: the kind switch is for adding only.
     let editing = app.agent_chat.settings.add.as_ref().is_some_and(|s| s.editing.is_some());
     let (title, ok) = if editing { ("ui.ai_edit_agent_title", "ui.ai_save") } else { ("ui.ai_add_agent_title", "ui.ai_add") };
+    // Modal so the card sits above the phone Assistant sheet (Foreground), not under it.
     let (closed, action) = ui_kit::Window::new(egui::Id::unique("sc_ai_add"), "settings", tr_by_id(title))
         .cards(2.0)
         .fields()
+        .as_modal()
         .actions(tr_by_id(ok), "Cancel", None)
         .show(ctx, true, |ui| {
             let Some(s) = app.agent_chat.settings.add.as_mut() else { return };
@@ -1714,6 +1736,18 @@ pub fn dialog(app: &mut SolveApp, ctx: &egui::Context) {
                             s.test = None;
                         }
                     });
+                    if s.protocol == Protocol::OpenAi {
+                        ui_kit::row(ui, tr!("ui.ai_alternate_url"), |ui| {
+                            let r = ui_kit::cell_editor(
+                                ui,
+                                egui::Id::unique("sc_ai_add_alt_url"),
+                                &mut s.alternate_base_url,
+                                tr!("ui.ai_alternate_url_hint"),
+                                false,
+                            );
+                            solidcraft_ui_registry::publish_target("ai_add:alternate_url", r.rect);
+                        });
+                    }
                     ui_kit::row(ui, tr!("ui.ai_model"), |ui| {
                         let (models, note) = listed_for(&app.agent_chat.settings.endpoint_models, s.listing.as_ref());
                         let rows = super::model_rows(models);
@@ -1811,6 +1845,7 @@ pub fn dialog(app: &mut SolveApp, ctx: &egui::Context) {
                 login: "",
                 found: false,
                 base_url: url.clone().unwrap_or_default(),
+                alternate_base_url: s.alternate_base_url.trim().to_string(),
                 model: s.model.trim().to_string(),
                 key: false,
                 allow_insecure_http: s.allow_insecure_http(),
@@ -1881,6 +1916,10 @@ fn add_agent(app: &mut SolveApp) -> Result<(), String> {
             c.kind = s.protocol.kind();
             c.ollama = s.protocol == Protocol::OpenAi && s.preset == 0;
             c.base_url = agents::normalize_url(&s.base_url)?;
+            c.alternate_base_url = match s.alternate_base_url.trim() {
+                "" => String::new(),
+                raw => agents::normalize_url(raw)?,
+            };
             c.allow_insecure_http = s.allow_insecure_http();
             c.model = s.model.trim().to_string();
             c.request_timeout_s = s.request_timeout_s.clamp(agents::MIN_REQUEST_TIMEOUT_S, agents::MAX_REQUEST_TIMEOUT_S);
@@ -3262,6 +3301,7 @@ mod card_tests {
             login: "",
             found: false,
             base_url: String::new(),
+            alternate_base_url: String::new(),
             model: String::new(),
             key: false,
             allow_insecure_http: false,

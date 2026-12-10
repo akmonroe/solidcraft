@@ -493,6 +493,12 @@ struct Shell {
     away: bool,
     /// Unsaved designs from the run before are still opening (`resume::RESTORING`).
     restoring: bool,
+    /// Crash summaries from the previous run; reopen/restore waits until the viewport pipeline
+    /// worker is started and at least one logic frame has painted (avoids a long stall / ANR on
+    /// first tap during GPU startup).
+    pending_resume: Option<Vec<solidcraft_engine::crash::Summary>>,
+    /// Logic frames since `Shell::new`; resume runs once this is past the first paint.
+    startup_frames: u8,
 }
 
 /// How often the settings are compared with those written (they are written when they differ).
@@ -524,6 +530,7 @@ impl Shell {
         if let Some(prefs) = &stored {
             solve.load_prefs(prefs);
         }
+        crate::agent_net::seed_default_agents(&mut solve);
         let graphics_settings = graphics::settings(&settings);
         solve.preferences.graphics_backend = graphics::chosen(&graphics_settings).to_string();
         solve.share_plugin_grants();
@@ -551,9 +558,10 @@ impl Shell {
             first_start: stored.is_none(),
             away: false,
             restoring: false,
+            pending_resume: Some(crashed),
+            startup_frames: 0,
         };
         shell.written_prefs = Some(shell.solve.prefs());
-        shell.resume(&crashed);
         if let Some((requested, previous)) = &shell.graphics.reverted {
             let (requested, previous) =
                 (solidcraft_ui_egui::prefs::graphics_backend_label(requested), solidcraft_ui_egui::prefs::graphics_backend_label(previous));
@@ -637,25 +645,52 @@ impl Shell {
     /// The 3D view's setup, a step a frame: the shader compile runs beside the window.
     fn gpu_step(&mut self) {
         use solidcraft_ui_egui::starting::{Poll, Worker};
-        let Some(gpu) = self.gpu.as_mut() else { return };
-        let Some(job) = &gpu.job else {
-            let rs = gpu.rs.clone();
-            let (depth_bits, samples, gpu_meshing) = (gpu.depth_bits, gpu.samples, !self.solve.cpu_meshing);
+        let start = self.gpu.as_ref().and_then(|gpu| {
+            gpu.job.is_none().then(|| (gpu.rs.clone(), gpu.supported.clone(), gpu.depth_bits, gpu.samples))
+        });
+        if let Some((rs, supported, depth_bits, samples)) = start {
+            let gpu_meshing = !self.solve.cpu_meshing;
             solidcraft_engine::crash::phase("viewport pipelines (shader compile)");
             solidcraft_engine::capture::coming(true);
+            // SwiftShader (and slow devices) can take minutes to compile viewport pipelines. Install
+            // the CPU picture renderer now so `ui.render` / `capture_view` work during that wait;
+            // the worker upgrades to the GPU capturer when the compile finishes.
+            solidcraft_ui_egui::gpu::install_cpu_picture_renderer();
             self.solve.viewport.gpu_preparing = true;
-            let build = move || {
-                let built = SolveApp::build_wgpu_split(&rs, depth_bits, STENCIL_BITS, samples, gpu_meshing);
-                solidcraft_ui_egui::gpu::install_picture_renderer(&rs);
-                built
+            let build = {
+                let rs = rs.clone();
+                move || {
+                    let built = SolveApp::build_wgpu_split(&rs, depth_bits, STENCIL_BITS, samples, gpu_meshing);
+                    solidcraft_ui_egui::gpu::install_picture_renderer(&rs);
+                    built
+                }
             };
             match Worker::spawn("viewport pipelines", self.ctx.clone(), build) {
-                Ok(job) => gpu.job = Some(job),
-                Err(e) => log::warn!("viewport pipelines: no thread for them: {e}"),
+                Ok(job) => {
+                    if let Some(gpu) = self.gpu.as_mut() {
+                        gpu.job = Some(job);
+                    }
+                }
+                Err(e) => {
+                    log::warn!("viewport pipelines: no thread for them ({e}); compiling on the window's thread");
+                    let built = SolveApp::build_wgpu_split(&rs, depth_bits, STENCIL_BITS, samples, gpu_meshing);
+                    solidcraft_ui_egui::gpu::install_picture_renderer(&rs);
+                    self.solve.adopt_wgpu(&rs, built);
+                    self.solve.msaa_supported = supported;
+                    solidcraft_ui_egui::prefs::check_msaa(&mut self.solve, samples);
+                    solidcraft_engine::crash::phase(solidcraft_engine::crash::RUNNING);
+                    self.frames_after_gpu = 1;
+                    self.gpu = None;
+                }
             }
             return;
+        }
+        let Some(gpu) = self.gpu.as_mut() else { return };
+        let poll = match gpu.job.as_mut() {
+            Some(job) => job.poll(),
+            None => return,
         };
-        match job.poll() {
+        match poll {
             Poll::Running => return,
             Poll::Done(built) => {
                 self.solve.adopt_wgpu(&gpu.rs, built);
@@ -675,6 +710,8 @@ impl Shell {
             }
             Poll::Failed => {
                 self.solve.gpu_unavailable();
+                // Keep headless pictures working even when the GPU compile panics.
+                solidcraft_ui_egui::gpu::install_cpu_picture_renderer();
                 solidcraft_engine::capture::coming(false);
             }
         }
@@ -822,10 +859,14 @@ impl Shell {
 /// The host services: the system's document pickers ([`Documents`]) and the graphics settings.
 fn services(docs: &Rc<RefCell<Documents>>, settings: &Path) -> Services {
     let (open, save) = (docs.clone(), docs.clone());
+    let secrets = std::sync::Arc::new(crate::agent_net::FileSecrets::new(settings.join("agent-keys.json")));
     Services {
         pick_open: Some(Box::new(move |filters: &[OpenFilter]| open.borrow_mut().pick_open(filters))),
         pick_save: Some(Box::new(move |name: &str, exts: &[&str]| save.borrow_mut().pick_save(name, exts))),
         graphics_path: Some(settings.join("graphics.json").to_string_lossy().into_owned()),
+        agent_http: Some(std::sync::Arc::new(crate::agent_net::agent_http)),
+        agent_http_stream: Some(std::sync::Arc::new(crate::agent_net::agent_http_stream)),
+        secrets: Some(secrets),
         ..Default::default()
     }
 }
@@ -860,7 +901,23 @@ impl eframe::App for Shell {
             solidcraft_engine::crash::background(false);
         }
         self.solve.session.crash_journal = solidcraft_engine::crash::enabled();
+        // Start the viewport pipeline worker before reopen/restore so the first frames stay
+        // responsive (avoids a long ANR on first tap while SwiftShader compiles shaders).
         self.gpu_step();
+        self.startup_frames = self.startup_frames.saturating_add(1);
+        // Frame 1: spawn the GPU worker and paint. Frame 2+: reopen/restore crashed designs.
+        let worker_going = match &self.gpu {
+            None => true,
+            Some(gpu) => gpu.job.is_some(),
+        };
+        if self.startup_frames >= 2
+            && worker_going
+            && let Some(crashed) = self.pending_resume.take()
+        {
+            self.resume(&crashed);
+        } else if self.pending_resume.is_some() {
+            ctx.request_repaint();
+        }
         self.solve.logic(ctx);
         if self.restoring && self.solve.file_load.idle() {
             self.restoring = false;

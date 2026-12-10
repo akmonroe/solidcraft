@@ -61,7 +61,7 @@ graphics choice, the thread-local keys) are tested on the host: `cargo test -p s
 | | |
 |---|---|
 | Package | `io.tangencylabs.solidcraft` (`SC_ANDROID_PACKAGE` changes it) |
-| Version | the workspace's (`0.58.3`), version code `(major·1000000 + minor·1000 + patch)·100 + build`, the APK build `SC_ANDROID_BUILD` in `env.sh` (5800303) |
+| Version | the workspace's (`0.58.4`), version code `(major·1000000 + minor·1000 + patch)·100 + build`, the APK build `SC_ANDROID_BUILD` in `env.sh` (5800401) |
 | minSdk / targetSdk | 26 (Android 8.0) / 35 (Android 15) |
 | ABIs | arm64-v8a; x86_64 with `--abi x86_64` or `all` |
 | Permissions | none (a test build: network, for its loopback control port) |
@@ -72,7 +72,7 @@ Copy the APK to the device and open it (allow installing from that app when Andr
 from a computer with USB debugging on:
 
 ```sh
-adb install -r target/android/solidcraft-0.58.3-android-arm64-v8a.apk
+adb install -r target/android/solidcraft-0.58.4-android-arm64-v8a.apk
 ```
 
 ## Using it
@@ -176,7 +176,7 @@ on opening). The library's own calls to the key functions go to `src/tls_keys.rs
 ```sh
 scripts/android/setup-sdk.sh --emulator
 scripts/android/build-apk.sh --test --abi x86_64
-scripts/android/emulator-smoke.sh --keep target/android/solidcraft-0.58.3-android-x86_64-test.apk
+scripts/android/emulator-smoke.sh --keep target/android/solidcraft-0.58.4-android-x86_64-test.apk
 scripts/android/smoke-flow.py
 ```
 

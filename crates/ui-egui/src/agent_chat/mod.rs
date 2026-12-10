@@ -1732,6 +1732,12 @@ pub(crate) fn connect_on(
     };
     let http = services.agent_http.clone();
     let http_stream = services.agent_http_stream.clone();
+    let api_agent = entry.kind.is_api();
+    if api_agent && chat.tools_rx.is_none() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        chat.tools_tx = Some(tx);
+        chat.tools_rx = Some(rx);
+    }
     if chat.tools_port.is_none()
         && let Some(start) = starter
     {
@@ -1743,10 +1749,13 @@ pub(crate) fn connect_on(
         }
     }
     let cli = find_cli();
-    if chat.tools_port.is_none() {
-        chat.notice(tr!("ui.agent_chat_no_control"), true);
-    } else if cli.is_none() {
-        chat.notice(tr!("ui.agent_chat_no_cli"), true);
+    let in_process_tools = api_agent && chat.tools_tx.is_some();
+    if !in_process_tools {
+        if chat.tools_port.is_none() {
+            chat.notice(tr!("ui.agent_chat_no_control"), true);
+        } else if cli.is_none() {
+            chat.notice(tr!("ui.agent_chat_no_cli"), true);
+        }
     }
     // Found, but it failed when asked its version (#9034): say why and how to reinstall it before
     // the system's own message arrives. It is still started, in case it only lacks `--version`.
@@ -1755,7 +1764,7 @@ pub(crate) fn connect_on(
     }
     let allow_paths = configured_allow_paths(&preferences.agent_allowed_paths);
     let bridge = cli.zip(chat.tools_port).map(|(cli, port)| acp::McpBridge { cli, port, allow_paths });
-    chat.tools_available = Some(bridge.is_some());
+    chat.tools_available = Some(bridge.is_some() || in_process_tools);
     chat.tools_bridged = bridge.is_some();
     let wake = ctx.clone();
     let cwd = working_dir();
@@ -1774,6 +1783,7 @@ pub(crate) fn connect_on(
                         name: entry.name.clone(),
                         protocol,
                         base_url: entry.base_url.clone(),
+                        alternate_base_url: entry.alternate_base_url.clone(),
                         model: entry.model.clone(),
                         key,
                         allow_insecure_http: entry.allow_insecure_http,
@@ -1782,6 +1792,8 @@ pub(crate) fn connect_on(
                         request_timeout_s: entry.request_timeout_s,
                         reasoning_effort: entry.reasoning_effort.clone(),
                         openai_responses: entry.openai_responses,
+                        fallback_enabled: preferences.agent_fallback_profile,
+                        auto_attach_view: preferences.agent_auto_attach_view,
                     },
                     start,
                 )
@@ -1946,6 +1958,7 @@ fn start_model_probe(entry: &agents::Entry, services: &crate::Services, ctx: &eg
                     name: entry.name.clone(),
                     protocol,
                     base_url: entry.base_url.clone(),
+                    alternate_base_url: entry.alternate_base_url.clone(),
                     model: entry.model.clone(),
                     key,
                     allow_insecure_http: entry.allow_insecure_http,
@@ -1954,6 +1967,8 @@ fn start_model_probe(entry: &agents::Entry, services: &crate::Services, ctx: &eg
                     request_timeout_s: entry.request_timeout_s,
                     reasoning_effort: entry.reasoning_effort.clone(),
                     openai_responses: entry.openai_responses,
+                    fallback_enabled: true,
+                    auto_attach_view: false,
                 },
                 start,
             )
@@ -3935,6 +3950,20 @@ pub fn undo_changes(app: &mut SolveApp, index: usize) {
     }
 }
 
+/// After undo/redo, keep each Changes card's `(undone)` label in sync with the live history:
+/// clear it when a Redo has put the design back at that message's mark.
+pub fn sync_changes_undone(chat: &mut AgentChat, session: &solidcraft_engine::Session) {
+    for item in &mut chat.items {
+        let Item::Changes { revision, history, undone, .. } = item else { continue };
+        if !*undone {
+            continue;
+        }
+        if revision.is(&session.doc) && UndoMark::reached(history, &session.undo) {
+            *undone = false;
+        }
+    }
+}
+
 /// The pending proposal's native command, if it still belongs to the design being shown.
 pub(crate) fn hole_review_commands(app: &mut SolveApp) -> Option<Vec<(String, Value)>> {
     let review = app.agent_chat.held.iter().find_map(|held| held.review.as_ref())?;
@@ -4189,7 +4218,9 @@ fn pump_tools_for(
         } else {
             (tool, always)
         };
+        let capture_ok = preferences.agent_allow_captures && matches!(req.method.as_str(), "ui.render" | "ui.screenshot");
         let verdict = match judged {
+            gate::Verdict::Ask(_) if capture_ok => gate::Verdict::Run { change: false },
             gate::Verdict::Ask(_) if !plugin_run && (mode == agents::Mode::All || always) => gate::Verdict::Run { change: true },
             gate::Verdict::Run { change: true } if mode == agents::Mode::Ask && !always => {
                 gate::Verdict::Ask(gate::describe(&req.method, &req.params))
@@ -5313,12 +5344,15 @@ pub fn control(app: &mut SolveApp, ctx: &egui::Context, p: &Value) -> Result<Val
         c.key = false;
         c.allow_insecure_http &= c.kind == agents::Kind::Api;
         c.openai_responses &= c.kind == agents::Kind::Api;
-        if app
-            .preferences
-            .agents
-            .iter()
-            .any(|old| old.id == c.id && ((old.allow_insecure_http && !c.allow_insecure_http) || old.openai_responses != c.openai_responses))
-        {
+        if app.preferences.agents.iter().any(|old| {
+            old.id == c.id
+                && (old.base_url != c.base_url
+                    || old.alternate_base_url != c.alternate_base_url
+                    || old.model != c.model
+                    || old.kind != c.kind
+                    || (old.allow_insecure_http && !c.allow_insecure_http)
+                    || old.openai_responses != c.openai_responses)
+        }) {
             disconnect_endpoint(app, &c.id);
         }
         app.preferences.agents.retain(|x| x.id != c.id);

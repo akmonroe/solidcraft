@@ -1,8 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- SolidCraft for Android (docs/android.md). scripts/android/build-apk.sh fills in the
-     @VERSION_CODE@, @VERSION_NAME@, @PACKAGE@ and @PERMISSIONS@ placeholders (a test build's
-     control channel needs the network permission for its loopback port; the app itself asks for
-     none); the SDK levels are passed to aapt2. -->
+     @VERSION_CODE@, @VERSION_NAME@, @PACKAGE@ and @PERMISSIONS@ placeholders; the SDK levels are
+     passed to aapt2. -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="@PACKAGE@"
     android:versionCode="@VERSION_CODE@"
@@ -24,6 +23,7 @@
         android:allowBackup="false"
         android:appCategory="productivity"
         android:resizeableActivity="true"
+        android:networkSecurityConfig="@xml/network_security_config"
         android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
 
         <!-- The Activity handles every configuration change itself (rotation, a keyboard, split

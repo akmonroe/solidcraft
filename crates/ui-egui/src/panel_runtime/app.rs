@@ -1846,9 +1846,12 @@ impl crate::SolveApp {
             // The root Assistant panel is suppressed. Forget only presentation
             // geometry and placement, so a later pop uses the saved window place.
             crate::agent_chat::poll(self, ui.ctx());
-            if !phone && self.panel_runtime.as_ref().is_some_and(|integration| integration.production.is_some()) {
+            let assistant_drawer = crate::phone::assistant_drawer_shown(self);
+            if (assistant_drawer || !phone)
+                && self.panel_runtime.as_ref().is_some_and(|integration| integration.production.is_some())
+            {
                 crate::agent_chat::prepare_shared(self, ui.ctx());
-            } else {
+            } else if !assistant_drawer {
                 self.agent_chat.panel_rect = None;
                 self.agent_chat.drop_rect = None;
                 self.agent_chat.window_placed = false;
@@ -1928,7 +1931,8 @@ impl crate::SolveApp {
             crate::drawing_workspace::chrome(self, ui, render_domain);
         }
         crate::drawing_workspace::show_add_sheet(self, ui.ctx());
-        if phone.is_none()
+        let assistant_drawer = crate::phone::assistant_drawer_shown(self);
+        if (phone.is_none() || assistant_drawer)
             && self.panel_runtime.as_ref().is_some_and(|integration| integration.production.is_some())
             && !self.preferences.agent_chat_popped
         {

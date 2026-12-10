@@ -17,6 +17,14 @@ fn phone(size: (f32, f32)) -> Harness {
     h
 }
 
+fn phone_with_ai(size: (f32, f32)) -> Harness {
+    let mut h = phone(size);
+    h.app.preferences.ai_features = true;
+    h.app.preferences.ai_toolbar_button = true;
+    h.frames(2);
+    h
+}
+
 /// The phone layout's places this frame.
 fn frame(h: &Harness) -> Frame {
     h.app.phone.frame().expect("the phone layout is laid out")
@@ -295,6 +303,48 @@ fn fingers_orbit_pan_and_pinch_the_view_and_two_at_rest_open_no_menu() {
     h.frame_with(touches(Some((a + d - s, Some(false))), &[(1, End, a + d - s), (2, End, b + d + s)]));
     h.frames(2);
     assert!(h.app.viewport.context_menu.is_none(), "and lifted, still no menu");
+}
+
+#[test]
+fn the_assistant_drawer_follows_ai_features_and_the_application_bar_button() {
+    let mut h = phone(PORTRAIT);
+    h.app.header = crate::toolbar::HeaderLayout::COMPACT;
+    h.app.preferences.ai_features = false;
+    h.frames(2);
+    assert!(handle_at("phone:assistant").is_none(), "no AI, no Assistant drawer button");
+    assert!(handle_at("titlebar:assistant").is_none(), "no AI, no application bar button");
+
+    h.app.preferences.ai_features = true;
+    h.app.preferences.ai_toolbar_button = true;
+    h.frames(4);
+    assert!(handle_at("phone:assistant").is_some(), "the edge opens Assistant");
+    // A narrow phone may drop the application bar Assistant when End controls do not fit;
+    // the edge button still opens the drawer. Prefer the bar button when it is present.
+    let open_via = if handle_at("titlebar:assistant").is_some() { "titlebar:assistant" } else { "phone:assistant" };
+
+    click(&mut h, open_via);
+    settle(&mut h);
+    assert_eq!(h.app.phone.open(), Some(Drawer::Assistant));
+    assert!(h.app.agent_chat.open);
+    let f = frame(&h);
+    let sheet = rect_of("phone:drawer").expect("the Assistant sheet");
+    assert_eq!(sheet.bottom(), f.view.bottom(), "up from the bottom for the chat");
+    assert!(rect_of("agent_chat:panel").is_some(), "the chat body is in the drawer");
+    click(&mut h, open_via);
+    settle(&mut h);
+    assert_eq!(h.app.phone.open(), None);
+    assert!(!h.app.agent_chat.open);
+}
+
+#[test]
+fn on_its_side_the_assistant_drawer_is_a_wide_side_sheet() {
+    let mut h = phone_with_ai(LANDSCAPE);
+    click(&mut h, "phone:assistant");
+    settle(&mut h);
+    let f = frame(&h);
+    let drawer = rect_of("phone:drawer").expect("the Assistant drawer");
+    assert_eq!(drawer.left(), f.view.left(), "in from the left in landscape");
+    assert!(drawer.width() > drawer.height() * 0.5, "wide enough for chat: {drawer:?}");
 }
 
 #[test]

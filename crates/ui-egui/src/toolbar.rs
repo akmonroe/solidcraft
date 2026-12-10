@@ -2677,7 +2677,7 @@ fn assistant_button(app: &mut SolveApp, ui: &mut egui::Ui, at: Rect) {
     app_bar::paint_item(
         ui,
         at,
-        app_bar::Control::Assistant { state, open: app.agent_chat.open },
+        app_bar::Control::Assistant { state, open: crate::phone::assistant_app_bar_open(app) },
         &resp,
         app_bar::item_opacity(ui.ctx(), "assistant"),
         "assistant",

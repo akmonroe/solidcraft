@@ -121,14 +121,15 @@ mapfile -t classes < <(find "$stage/classes" -name '*.class' | sort)
 "$SC_ANDROID_BUILD_TOOLS_DIR/d8" --release --min-api "$SC_ANDROID_MIN_SDK" --lib "$SC_ANDROID_JAR" --output "$stage/dex" "${classes[@]}"
 
 echo "Linking the manifest and resources"
-permissions=""
+permissions='<uses-permission android:name="android.permission.INTERNET" />'
 link_flags=()
 if [ "$test_build" = 1 ]; then
-    permissions='<uses-permission android:name="android.permission.INTERNET" />'
     link_flags=(--debug-mode)
 fi
 sed -e "s/@PACKAGE@/$package/" -e "s/@VERSION_CODE@/$version_code/" -e "s/@VERSION_NAME@/$version/" \
     -e "s|@PERMISSIONS@|$permissions|" "$android/AndroidManifest.xml" >"$stage/AndroidManifest.xml"
+mkdir -p "$stage/res/xml"
+cp "$android/res/xml/network_security_config.xml" "$stage/res/xml/"
 # The launcher icon: the app mark's Linux exports (assets/icons/app), one per density.
 icons="$root/assets/icons/app/linux/exports/hicolor"
 for pair in mdpi:48 hdpi:64 xhdpi:128 xxhdpi:256 xxxhdpi:256; do
