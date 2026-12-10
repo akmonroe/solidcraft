@@ -16,6 +16,9 @@ use solidcraft_theme::Tokens;
 
 pub use crate::workspace::TABS;
 
+#[path = "toolbar_phone.rs"]
+pub(crate) mod phone;
+
 /// Planned Drawing tools stay unavailable to the engine, but reviewed option layouts can open.
 /// Execution availability remains entirely owned by the engine command.
 pub(crate) fn can_start(app: &SolveApp, info: &solidcraft_engine::CommandInfo) -> bool {
@@ -310,7 +313,8 @@ pub fn app_bar(app: &mut SolveApp, ui: &mut egui::Ui) {
                 quick_ids: &quick_ids,
                 mark: &|painter, at| solidcraft_look::glyphs::brand_mark(painter, at),
                 name: "SolidCraft",
-                leading: crate::parts_library::available(app).then_some(vec2(app_bar::ITEM_HEIGHT, app_bar::ITEM_HEIGHT)),
+                // The parts library is a docked panel, which the phone layout leaves out.
+                leading: (crate::parts_library::available(app) && !app.phone.active()).then_some(vec2(app_bar::ITEM_HEIGHT, app_bar::ITEM_HEIGHT)),
                 home: app_bar::BarButton { id: "home", icon: "home", tip: tr!(app, "ui.start_page"), enabled: idle, narrow: false, wide_only: false },
                 file: tr!(app, "ui.file"),
                 file_open,

@@ -317,6 +317,8 @@ pub struct Panel<'a> {
     pub reset_scroll: bool,
     pub joined: Option<super::DockEdges>,
     pub grow_key: Option<egui::Id>,
+    /// Held to the viewport's bottom ([`Panel::bottom_sheet`]): the card's most height.
+    pub sheet: Option<f32>,
 }
 
 pub struct WorkspaceOptions<'a> {
@@ -755,6 +757,27 @@ impl<'a> Panel<'a> {
             reset_scroll: false,
             joined: None,
             grow_key: None,
+            sheet: None,
+        }
+    }
+
+    /// A sheet along the bottom of the viewport (a phone's): the card's bottom stays on the
+    /// viewport's and the card grows upward with its content, to at most `max_height`. The anchor's
+    /// height is ignored; the card takes its height from its last showing, so it rises to fit
+    /// content that grew a frame later.
+    pub fn bottom_sheet(mut self, max_height: f32) -> Self {
+        self.sheet = (max_height.is_finite() && max_height > 0.0).then_some(max_height);
+        self
+    }
+
+    /// The lowest the card's outer edge may reach below `top`: the viewport's bottom, or for a
+    /// bottom sheet its whole height below `top`, so content that grew has room until the sheet
+    /// rises next frame.
+    fn bottom_limit(&self, top: f32, gap: f32) -> f32 {
+        let bottom = self.viewport.bottom() - gap;
+        match self.sheet {
+            Some(max) => top + max.min((bottom - self.viewport.top()).max(0.0)),
+            None => bottom,
         }
     }
 
@@ -837,7 +860,15 @@ impl<'a> Panel<'a> {
         };
         let t = Tokens::get();
         let chrome = t.form_header_height + t.form_footer_height + t.form_gap_y * 2.0 + self.frame.total_margin().sum().y + gap;
-        egui::pos2(x, self.anchor.y.clamp(viewport.top(), (viewport.bottom() - chrome).max(viewport.top())))
+        let y = match self.sheet {
+            Some(max) => {
+                let bottom = viewport.bottom() - gap;
+                let height = sheet_height(ctx, self.id).unwrap_or(max).min(max);
+                (bottom - height).clamp(viewport.top(), bottom.max(viewport.top()))
+            }
+            None => self.anchor.y.clamp(viewport.top(), (viewport.bottom() - chrome).max(viewport.top())),
+        };
+        egui::pos2(x, y)
     }
 
     /// One positioned frame supplies both the outer surface and its footer corners.
@@ -871,7 +902,7 @@ impl<'a> Panel<'a> {
         let margin = frame.total_margin();
         let width = self.width.min(viewport.width().max(0.0));
         let inner_width = (width - margin.sum().x).max(0.0);
-        let height = (viewport.bottom() - anchor.y - gap).max(0.0);
+        let height = (self.bottom_limit(anchor.y, gap) - anchor.y).max(0.0);
         // Place the card by its left edge, worked out from the outer width the window is held to.
         // Pivoting on the right edge subtracts the size egui measured last frame, and at a
         // fractional display scale rounding the left edge to a physical pixel changes the next
@@ -902,7 +933,8 @@ impl<'a> Panel<'a> {
             .fade_in(false)
             .fade_out(false)
             .order(egui::Order::Middle);
-        super::container::FeatureWindow::new(window, self.id, frame)
+        let window = super::container::FeatureWindow::new(window, self.id, frame);
+        if self.sheet.is_some() { window.sheet() } else { window }
     }
 
     /// Feature header, scrolling padded body, pinned actions, drag target and compute status.
@@ -992,6 +1024,11 @@ impl<'a> Panel<'a> {
             } else {
                 crate::frame::drag_dock(ui, band, heading.drag_key, heading.moved, self.bounded_anchor(ui.ctx()) - heading.docked);
             }
+            if self.sheet.is_some()
+                && let Some(collapsed) = collapsed.as_deref_mut()
+            {
+                sheet_swipe(ui, band, collapsed);
+            }
             let mut close = false;
             let top = if !pinned && left.is_none() && DialogButtons::current(ui.ctx()) == DialogButtons::Top {
                 Some(TopHeader::new(ui, self.ok, heading.apply_label, self.cancel, collapsed.as_deref_mut(), &mut close))
@@ -1003,10 +1040,9 @@ impl<'a> Panel<'a> {
                 }
                 None
             };
-            let bottom = self.viewport.bottom()
-                - super::Container::new(ui.ctx(), super::Surface::Feature).gap()
-                - self.frame.inner_margin.bottomf()
-                - self.frame.stroke.width;
+            let gap = super::Container::new(ui.ctx(), super::Surface::Feature).gap();
+            let bottom =
+                self.bottom_limit(self.bounded_anchor(ui.ctx()).y, gap) - self.frame.inner_margin.bottomf() - self.frame.stroke.width;
             let footer_height = if top.is_some() { 0.0 } else { t.form_footer_height };
             let diagram_height = diagram.as_ref().map_or(0.0, |(height, _)| *height);
             let gaps = if pinned { 2.0 } else { 1.0 };
@@ -1189,6 +1225,55 @@ impl<'a> Panel<'a> {
             super::Container::finish_content(ui, self.positioned_frame(ui.ctx()));
         });
     }
+}
+
+fn sheet_height_id(id: egui::Id) -> egui::Id {
+    id.with("sc_sheet_height")
+}
+
+/// The outer height a bottom sheet's card had when it was last shown.
+fn sheet_height(ctx: &egui::Context, id: egui::Id) -> Option<f32> {
+    ctx.data(|d| d.get_temp::<f32>(sheet_height_id(id)))
+}
+
+/// Remember the card's measured outer height for the next frame's top. Changes within half a
+/// point are rounding to the pixel grid: following them would move the card a pixel each frame.
+pub(crate) fn note_sheet_height(ctx: &egui::Context, id: egui::Id, height: f32) {
+    if !height.is_finite() || height <= 0.0 {
+        return;
+    }
+    let before = sheet_height(ctx, id);
+    if before.is_none_or(|before| (before - height).abs() > 0.5) {
+        ctx.data_mut(|d| d.insert_temp(sheet_height_id(id), height));
+        ctx.request_repaint();
+    }
+}
+
+/// A finger dragging a sheet's title band down folds the sheet to its title and actions, and
+/// dragging it up unfolds it.
+fn sheet_swipe(ui: &mut Ui, band: egui::Rect, collapsed: &mut bool) {
+    let response = ui.interact(band, ui.scope_id().with("sc_sheet_swipe"), egui::Sense::drag());
+    let travelled = response.id.with("travelled");
+    if response.drag_started() {
+        ui.ctx().data_mut(|d| d.insert_temp(travelled, 0.0_f32));
+    }
+    if !response.dragged() {
+        return;
+    }
+    let distance = ui.ctx().data(|d| d.get_temp::<f32>(travelled)).unwrap_or(0.0) + response.drag_delta().y;
+    let far = Tokens::get().space_24;
+    let fold = if distance > far && !*collapsed {
+        Some(true)
+    } else if distance < -far && *collapsed {
+        Some(false)
+    } else {
+        None
+    };
+    if let Some(fold) = fold {
+        *collapsed = fold;
+        ui.ctx().request_repaint();
+    }
+    ui.ctx().data_mut(|d| d.insert_temp(travelled, if fold.is_some() { 0.0 } else { distance }));
 }
 
 /// System window built on Panel's shared floating card: 40 pt header, bounded content,

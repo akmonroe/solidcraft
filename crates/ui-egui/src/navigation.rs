@@ -2593,6 +2593,11 @@ impl TouchNavigation {
         self.owned
     }
 
+    /// Two or more fingers are on the view, or were in this gesture: a pinch or a pan.
+    pub(crate) fn several(&self) -> bool {
+        self.multiple || self.contacts.len() >= 2
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn frame(
         &mut self,

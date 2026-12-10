@@ -34,11 +34,22 @@ const KEYS: [[(&str, PadKey); 4]; 5] = [
     [("+", PadKey::Insert("+")), ("mm", PadKey::Insert(" mm")), ("in", PadKey::Insert(" in")), ("deg", PadKey::Insert(" deg"))],
 ];
 
+/// How tall the pad is.
+pub fn number_pad_height() -> f32 {
+    let rows = KEYS.len() + 2;
+    rows as f32 * KEY_HEIGHT + (rows - 1) as f32 * Tokens::get().space_4
+}
+
+/// Whether the window is tall enough for the pad and the value it types into (a phone on its side
+/// is not): where it is not, the system keyboard types instead.
+pub fn number_pad_fits(ctx: &egui::Context) -> bool {
+    ctx.content_rect().height() >= number_pad_height() + 2.0 * KEY_HEIGHT
+}
+
 /// The pad across the available width; the key pressed this frame, and where the pad is.
 pub fn number_pad(ui: &mut Ui) -> (Option<PadKey>, Rect) {
     let gap = Tokens::get().space_4;
-    let rows = KEYS.len() + 2;
-    let rect = ui.allocate_space(vec2(ui.available_width(), rows as f32 * KEY_HEIGHT + (rows - 1) as f32 * gap)).1;
+    let rect = ui.allocate_space(vec2(ui.available_width(), number_pad_height())).1;
     let cell = (rect.width() - 3.0 * gap) / 4.0;
     let at = |row: usize, col: usize, span: usize| {
         let min = rect.min + vec2(col as f32 * (cell + gap), row as f32 * (KEY_HEIGHT + gap));

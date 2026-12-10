@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use eframe::wgpu;
 use solidcraft_engine::Session;
+use solidcraft_ui_egui::toolbar::HeaderLayout;
 use solidcraft_ui_egui::{OpenFilter, Services, SolveApp};
 use winit::platform::android::activity::AndroidApp;
 
@@ -20,6 +21,9 @@ use crate::insets::Insets;
 use crate::keyboard::{self, Typed, Visibility};
 use crate::pointers::Pointers;
 use crate::{java, logcat, resume};
+
+/// The interface scale a phone-sized window starts with: body text of 12 points reads at about 14 dp.
+const PHONE_SCALE: f32 = 1.15;
 
 /// The scene's depth and stencil bits (a float depth where the device has it), as the desktop's.
 const DEPTH_BITS: u8 = 24;
@@ -744,9 +748,10 @@ impl Shell {
 
     /// A first start's settings for a touch screen, kept as any other setting once chosen: the
     /// interface scale (the desktop's layout wants about 1000 points across, and a finger bigger
-    /// controls than a mouse), and fingers that move the view (one orbits, two pan and pinch to
-    /// zoom), as a tablet's other apps do. A pen's taps and Pencil mode stay as everywhere: the
-    /// first pen offers Pencil mode (`pen_offer`).
+    /// controls than a mouse; a phone's layout is made for its narrow window, and takes text to
+    /// the 14 dp a phone's own apps read at), and fingers that move the view (one orbits, two pan
+    /// and pinch to zoom), as a tablet's other apps do. A pen's taps and Pencil mode stay as
+    /// everywhere: the first pen offers Pencil mode (`pen_offer`).
     fn on_first_start(&mut self, ctx: &egui::Context) {
         if !std::mem::take(&mut self.first_start) {
             return;
@@ -755,10 +760,25 @@ impl Shell {
         let screen = ctx.content_rect().size() * ctx.zoom_factor();
         let across = screen.x.max(screen.y);
         if across.is_finite() && across > 0.0 {
-            let scale = (across / 1000.0).clamp(1.0, 1.25);
+            let window = ctx.viewport_rect().size() * ctx.zoom_factor();
+            let scale = if solidcraft_ui_egui::phone::phone_sized(window.x, window.y) { PHONE_SCALE } else { (across / 1000.0).clamp(1.0, 1.25) };
             self.solve.preferences.ui_scale = (scale * 20.0).round() / 20.0;
             log::info!("Android: interface scale {} for a screen {across:.0} points across", self.solve.preferences.ui_scale);
         }
+    }
+
+    /// The layout follows the window's size in dp every frame, so a turn, a split screen or a
+    /// fold changes it at once: a phone-sized window has the phone layout
+    /// (`solidcraft_ui_egui::phone`) and the application bar's compact order, a wider one the
+    /// tablet's, as before.
+    fn follow_window_size(&mut self, ctx: &egui::Context) {
+        let window = ctx.viewport_rect().size() * ctx.zoom_factor();
+        let phone = solidcraft_ui_egui::phone::phone_sized(window.x, window.y);
+        if phone != self.solve.phone_layout() {
+            log::info!("Android: the {} layout for a window {:.0} by {:.0} dp", if phone { "phone" } else { "tablet" }, window.x, window.y);
+        }
+        self.solve.set_phone_layout(phone, self.insets.keyboard_up());
+        self.solve.header = if phone { HeaderLayout::COMPACT } else { HeaderLayout::DESKTOP };
     }
 
     /// The safe area as egui takes it, and the strips outside it painted as the app bar is.
@@ -893,6 +913,7 @@ impl eframe::App for Shell {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.on_first_start(&ctx);
+        self.follow_window_size(&ctx);
         self.paint_outside_content(ui);
         let content = ctx.content_rect();
         ui.scope_builder(egui::UiBuilder::new().max_rect(content), |ui| self.solve.ui(ui));

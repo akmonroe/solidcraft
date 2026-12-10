@@ -17,6 +17,7 @@ pub(crate) use preferences::panel_layout_snapshot;
 pub use preferences::*;
 pub(crate) use production::PanelVisibilitySnapshot;
 pub(crate) use production::apply_placement_command;
+pub(crate) use production::phone_contents;
 pub(crate) use production::place_assistant;
 pub(crate) use production::refresh_production;
 pub(crate) use production::register_content_focus;

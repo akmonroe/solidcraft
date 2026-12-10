@@ -29,7 +29,7 @@ pub(crate) const HEIGHT: f32 = crate::ui_kit::present::status_line::HEIGHT;
 /// The bar is drawn: the preference is on, outside the compact browser embed (which has no
 /// application chrome).
 pub(crate) fn shown(app: &SolveApp) -> bool {
-    app.preferences.status_bar && !app.embedded
+    app.preferences.status_bar && !app.embedded && !app.phone.active()
 }
 
 /// The open sketch's state as its solve reports it.

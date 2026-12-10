@@ -2,9 +2,11 @@
 //! itself (a sketch tool's value box, a dialog's first value) asks the platform for text input,
 //! and on a touch screen that brings up the system keyboard over half the screen. While the app
 //! is used with a finger or a pen, a focused field asks for nothing until you tap it; then a
-//! value field gets the number pad under it, and any other text field the system keyboard. The
-//! pad's Keyboard key hands that field over to the system keyboard. A mouse keeps today's
-//! behaviour, and so does a hardware keyboard (its keys still reach the focused field).
+//! value field gets the number pad under it (in a window tall enough for it: a phone on its side
+//! has the system keyboard), and any other text field the system keyboard. The first tap selects
+//! the value, so what is typed replaces it. The pad's Keyboard key hands that field over to the
+//! system keyboard. A mouse keeps today's behaviour, and so does a hardware keyboard (its keys
+//! still reach the focused field).
 //!
 //! The pad's keys reach the field as the keys they stand for, next frame, so every field edits
 //! as if they were typed. The sketch dimension box draws its own pad (`dim_view`).
@@ -27,6 +29,9 @@ struct State {
     keyboard: Option<egui::Id>,
     /// egui's focus rule from before the pad showed: a tap on the pad keeps the field's keyboard.
     surrender_before: Option<egui::SurrenderFocusOn>,
+    /// The value field a finger or pen is tapping for the first time since it took the keyboard:
+    /// its whole value is selected as the tap lifts, so what is typed replaces it.
+    fresh: Option<egui::Id>,
 }
 
 fn state_id() -> egui::Id {
@@ -47,16 +52,28 @@ pub(crate) fn hold(app: &mut SolveApp, ctx: &egui::Context) {
     let focused = ctx.memory(|memory| memory.focused());
     s.tapped = s.tapped.filter(|id| Some(*id) == focused);
     s.keyboard = s.keyboard.filter(|id| Some(*id) == focused);
+    s.fresh = s.fresh.filter(|id| Some(*id) == focused);
     let mut pad = None;
     if let Some(id) = focused.filter(|_| by_hand) {
         // Not `read_response`: working out a response gives up the field's keyboard on a press
         // elsewhere, a press on the pad included.
         let field = ctx.viewport(|v| v.this_pass.widgets.get(id).or_else(|| v.prev_pass.widgets.get(id)).map(|w| w.rect));
         let tap = ctx.input(|i| (i.pointer.any_pressed() || i.pointer.any_released()).then(|| i.pointer.interact_pos()).flatten());
+        let value = crate::ui_kit::focused_value_field(ctx) == Some(id);
         if tap.zip(field).is_some_and(|(p, r)| r.contains(p)) {
+            if s.tapped != Some(id) && value {
+                s.fresh = Some(id);
+            }
             s.tapped = Some(id);
+            // A tap puts the caret where it lands, as a click does, so digits typed next would go
+            // in beside the value. Selected while the finger is still down, the caret would follow
+            // it again; selected as it lifts, the value stays selected and is typed over.
+            if s.fresh == Some(id) && ctx.input(|i| i.pointer.any_released()) && crate::ui_kit::select_focused_text(ctx, id) {
+                s.fresh = None;
+            }
         }
-        let wants_pad = s.tapped == Some(id) && s.keyboard != Some(id) && crate::ui_kit::focused_value_field(ctx) == Some(id);
+        // A window too short for the pad (a phone on its side) types on the system keyboard.
+        let wants_pad = s.tapped == Some(id) && s.keyboard != Some(id) && value && crate::ui_kit::number_pad_fits(ctx);
         if let Some(field) = field.filter(|_| wants_pad) {
             let (key, rect) = show_pad(ctx, field);
             pad = Some((rect, field));
@@ -195,5 +212,44 @@ mod tests {
         h.frames(2);
         assert!(h.output.ime.is_some() && pad_key("8").is_none(), "Keyboard: the system keyboard instead of the pad");
         assert_eq!(distance(&h).as_deref(), Some("12"), "the field kept its value and the keyboard");
+    }
+
+    /// A finger's first tap on a value selects all of it, so the digits typed then replace it;
+    /// the next tap puts the caret where it lands, as a click does.
+    #[test]
+    fn a_fingers_first_tap_on_a_value_selects_it_so_what_is_typed_replaces_it() {
+        crate::dim_view::cancel();
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[30,20]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.call("ui.prefs", json!({"value_boxes_in_view": false}));
+        h.call("ui.view", json!({"view":"top"}));
+        h.call("ui.view", json!({"view":"fit"}));
+        h.step(&json!({"start":"solid.extrude"})).unwrap();
+        h.frames(8);
+        if h.app.dialog.as_ref().is_some_and(|d| d.items().is_empty()) {
+            h.step(&json!({"click": {"world": [15, 10, 0]}})).unwrap();
+        }
+        let before = distance(&h).expect("Extrude's distance");
+        assert!(!before.is_empty() && before != "30", "a value to type over: {before:?}");
+        finger(&mut h);
+        h.frames(2);
+        crate::test_support::click(&mut h, "dialog:Distance");
+        h.frames(2);
+        for label in ["3", "0"] {
+            let at = pad_key(label).unwrap_or_else(|| panic!("the pad's {label} key"));
+            h.step(&json!({"click": at})).unwrap();
+            h.frames(1);
+        }
+        assert_eq!(distance(&h).as_deref(), Some("30"), "typed over {before:?}");
+        crate::test_support::click(&mut h, "dialog:Distance");
+        h.frames(2);
+        let at = pad_key("5").expect("the pad's 5 key");
+        h.step(&json!({"click": at})).unwrap();
+        h.frames(1);
+        let after = distance(&h).unwrap_or_default();
+        assert!(after.len() == 3 && after.contains("30") && after.contains('5'), "a second tap keeps the value and types into it: {after:?}");
     }
 }

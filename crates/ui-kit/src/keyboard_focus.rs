@@ -104,6 +104,18 @@ pub(crate) fn note_focused_text(ctx: &egui::Context, id: egui::Id, chars: usize)
     ctx.data_mut(|d| d.insert_temp(focused_text_id(), (pass, id, chars)));
 }
 
+/// Select all the text of the kit box `id`, which has the keyboard and drew this pass, as Tab into
+/// it does: a value a finger has just tapped is then typed over, not into. Returns whether it did.
+pub fn select_focused_text(ctx: &egui::Context, id: egui::Id) -> bool {
+    let pass = ctx.cumulative_pass_nr();
+    let noted = ctx.data(|d| d.get_temp::<(u64, egui::Id, usize)>(focused_text_id()));
+    let Some((_, _, chars)) = noted.filter(|(drawn, noted, _)| *drawn == pass && *noted == id) else { return false };
+    let mut state = egui::text_edit::TextEditState::load(ctx, id).unwrap_or_default();
+    state.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(0), CCursor::new(chars))));
+    state.store(ctx, id);
+    true
+}
+
 /// Per viewport: the box that had the keyboard at the end of the last pass, and the frame Tab was
 /// last pressed in.
 #[derive(Default)]
