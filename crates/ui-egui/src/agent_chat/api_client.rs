@@ -949,6 +949,7 @@ pub struct ApiConfig {
 }
 
 impl ApiConfig {
+    #[cfg_attr(not(test), allow(dead_code))]
     fn with_http(protocol: Protocol, base_url: &str, http: HttpFn) -> ApiConfig {
         ApiConfig {
             name: "Test".into(),
