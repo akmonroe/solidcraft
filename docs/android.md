@@ -61,7 +61,7 @@ graphics choice, the thread-local keys) are tested on the host: `cargo test -p s
 | | |
 |---|---|
 | Package | `io.tangencylabs.solidcraft` (`SC_ANDROID_PACKAGE` changes it) |
-| Version | the workspace's (`0.58.3`), version code `(major·1000000 + minor·1000 + patch)·100 + build`, the APK build `SC_ANDROID_BUILD` in `env.sh` (5800302) |
+| Version | the workspace's (`0.58.3`), version code `(major·1000000 + minor·1000 + patch)·100 + build`, the APK build `SC_ANDROID_BUILD` in `env.sh` (5800303) |
 | minSdk / targetSdk | 26 (Android 8.0) / 35 (Android 15) |
 | ABIs | arm64-v8a; x86_64 with `--abi x86_64` or `all` |
 | Permissions | none (a test build: network, for its loopback control port) |

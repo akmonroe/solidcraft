@@ -30,7 +30,7 @@ export SC_ANDROID_NDK="29.0.14206865"
 export SC_ANDROID_SYSTEM_IMAGE="system-images;android-35;default;x86_64"
 # The APK build of this version, the last part of its version code (build-apk.sh): one up for a
 # new APK of the same version, so Android installs it over the last; back to 1 for a new version.
-export SC_ANDROID_BUILD="2"
+export SC_ANDROID_BUILD="3"
 
 export ANDROID_NDK_ROOT="$ANDROID_HOME/ndk/$SC_ANDROID_NDK"
 export ANDROID_NDK_HOME="$ANDROID_NDK_ROOT"
