@@ -5328,12 +5328,15 @@ pub fn control(app: &mut SolveApp, ctx: &egui::Context, p: &Value) -> Result<Val
         c.key = false;
         c.allow_insecure_http &= c.kind == agents::Kind::Api;
         c.openai_responses &= c.kind == agents::Kind::Api;
-        if app
-            .preferences
-            .agents
-            .iter()
-            .any(|old| old.id == c.id && ((old.allow_insecure_http && !c.allow_insecure_http) || old.openai_responses != c.openai_responses))
-        {
+        if app.preferences.agents.iter().any(|old| {
+            old.id == c.id
+                && (old.base_url != c.base_url
+                    || old.alternate_base_url != c.alternate_base_url
+                    || old.model != c.model
+                    || old.kind != c.kind
+                    || (old.allow_insecure_http && !c.allow_insecure_http)
+                    || old.openai_responses != c.openai_responses)
+        }) {
             disconnect_endpoint(app, &c.id);
         }
         app.preferences.agents.retain(|x| x.id != c.id);

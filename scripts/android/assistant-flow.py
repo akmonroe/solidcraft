@@ -110,22 +110,38 @@ def has_error_notice(state: dict) -> bool:
     for item in state.get("items") or []:
         if item.get("notice") and item.get("error"):
             return True
-        if item.get("notice") and "error" in str(item.get("notice", "")).lower():
+        notice = str(item.get("notice", "")).lower()
+        if item.get("notice") and any(
+            token in notice for token in ("error", "fail", "refused", "unreachable", "timed out", "timeout", "connect")
+        ):
             return True
+    note = str(state.get("modelsNote") or state.get("models_note") or "").lower()
+    if note and any(token in note for token in ("error", "fail", "refused", "unreachable", "timed out", "timeout", "connect")):
+        return True
     return False
 
 
-def has_picture_in_chat(state: dict) -> bool:
+def capture_view_succeeded(state: dict) -> bool:
+    for item in state.get("items") or []:
+        if not item.get("tool"):
+            continue
+        title = str(item.get("title", "")).lower()
+        if "capture" not in title:
+            continue
+        status = str(item.get("status", "")).lower()
+        output = str(item.get("output", "")).lower()
+        if "fail" in status or "no renderer" in output or "render failed" in output:
+            return False
+        if "completed" in status or "image" in output or "png" in output or "data:image" in output:
+            return True
     for item in state.get("items") or []:
         if item.get("user") and item.get("pictures", 0) > 0:
-            return True
-        if item.get("tool") and "capture" in str(item.get("title", "")).lower():
             return True
     return False
 
 
 def configure_mock_agent(flow: Flow, port: int, unreachable: bool = False) -> dict:
-    base = "http://127.0.0.1:1/v1" if unreachable else MOCK_BASE.format(port=port)
+    base = "http://127.0.0.1:9/v1" if unreachable else MOCK_BASE.format(port=port)
     params = {
         "features": True,
         "toolbar_button": True,
@@ -135,9 +151,10 @@ def configure_mock_agent(flow: Flow, port: int, unreachable: bool = False) -> di
             "name": "Mock (local)",
             "kind": "api",
             "base_url": base,
+            "alternate_base_url": "",
             "model": MODEL,
             "allow_insecure_http": True,
-            "request_timeout_s": 120,
+            "request_timeout_s": 60 if unreachable else 120,
         },
         "agent": AGENT_ID,
         "model": MODEL,
@@ -181,9 +198,10 @@ def open_assistant_ui(flow: Flow) -> None:
 def try_prefs_assistant(flow: Flow) -> None:
     try:
         prefs = flow.control.call("ui.prefs", {"open": "Assistant"})
-        flow.check("open Assistant preferences page", bool(prefs.get("open")), prefs.get("open"))
+        dialog = prefs.get("dialog")
+        flow.check("open Assistant preferences page", dialog == "Assistant", dialog)
         flow.shot("prefs-assistant")
-        flow.control.call("ui.prefs", {"open": False})
+        flow.control.call("ui.prefs", {"button": "cancel"})
     except RuntimeError as error:
         flow.check("open Assistant preferences page", False, str(error))
 
@@ -211,7 +229,11 @@ def main() -> int:
         try_prefs_assistant(flow)
 
         state = configure_mock_agent(flow, args.port)
-        flow.check("assistant agent configured for mock endpoint", state.get("agent") == AGENT_ID, state.get("agent"))
+        flow.check(
+            "assistant agent configured for mock endpoint",
+            state.get("currentAgent") == AGENT_ID,
+            state.get("currentAgent") or state.get("agent"),
+        )
         connected = connect_agent(flow)
         flow.check("assistant connects to mock", connected.get("state") == "ready", connected.get("state"))
         flow.shot("assistant-connected")
@@ -242,6 +264,9 @@ def main() -> int:
                 "see transcript items in results",
             )
 
+            state = agent_state(flow)
+            flow.check("capture_view returns a view image", capture_view_succeeded(state), "see tool output in results")
+
             print("Undo assistant changes")
             try:
                 flow.control.call("ui.agent_chat", {"undo": True})
@@ -252,10 +277,8 @@ def main() -> int:
             except RuntimeError as error:
                 flow.check("undo assistant changes", False, str(error))
 
-            state = agent_state(flow)
-            flow.check("capture_view path ran or chat has a view image", has_picture_in_chat(state), "optional if tools differ")
-
         print("Unreachable endpoint error path")
+        stop_mock()
         configure_mock_agent(flow, args.port, unreachable=True)
         connect_agent(flow)
         try:
@@ -263,12 +286,16 @@ def main() -> int:
         except RuntimeError as error:
             flow.check("send on unreachable endpoint", False, str(error))
         else:
-            bad = wait_turn_done(flow, seconds=180)
+            bad = wait_turn_done(flow, seconds=120)
             flow.shot("unreachable")
+            detail = None
+            if bad:
+                notices = [item.get("notice") for item in (bad.get("items") or []) if item.get("notice")]
+                detail = {"state": bad.get("state"), "notices": notices[:3], "modelsNote": bad.get("modelsNote")}
             flow.check(
                 "unreachable endpoint shows a clear error",
-                bad and (bad.get("state") == "failed" or has_error_notice(bad)),
-                bad.get("state") if bad else None,
+                bool(bad) and has_error_notice(bad),
+                detail,
             )
 
         if not args.no_video:
