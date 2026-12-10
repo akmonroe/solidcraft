@@ -352,9 +352,8 @@ fn edge_buttons(app: &mut SolveApp, ctx: &egui::Context, frame: &Frame) {
     let column = frame.edge_buttons(drawers.len());
     let gap = Tokens::get().space_4;
     let mut clicked = None;
-    // Beside the view's own controls, under the boxes, popups and windows drawn over the view.
-    let area = Container::new(ctx, Surface::Navigation).area(egui::Id::unique("sc_phone_edge")).order(egui::Order::Background);
-    area.fixed_pos(column.min).constrain(false).show(ctx, |ui| {
+    // Beside the view's own controls (Middle, with the sheet), under Foreground popups and menus.
+    Container::new(ctx, Surface::Navigation).area(egui::Id::unique("sc_phone_edge")).fixed_pos(column.min).constrain(false).show(ctx, |ui| {
         // The area is as big as its buttons, so it is the layer on top over them.
         ui.set_min_size(column.size());
         for (i, drawer) in drawers.iter().enumerate() {
