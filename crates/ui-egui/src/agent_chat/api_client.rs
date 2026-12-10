@@ -5014,6 +5014,9 @@ mod tests {
         let w = Worker {
             cfg,
             mcp: None,
+            tools_tx: None,
+            tool_cwd: std::env::temp_dir(),
+            tool_shot: 0,
             next: 0,
             tools: vec![json!({"type": "function", "function": {"name": "measure"}})],
             tool_names: vec!["measure".into()],
