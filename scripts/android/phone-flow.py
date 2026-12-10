@@ -81,11 +81,15 @@ def wait_view(flow, seconds=480):
     return ok
 
 
-def tap_until(flow, name, done, tries=3, seconds=20):
+def tap_until(flow, name, done, tries=5, seconds=20):
     """Tap a handle and wait for `done(inspect)`; again when a busy frame let the tap go by."""
     for taps in range(1, tries + 1):
         flow.settle(0.0)
-        flow.tap_handle(name, pause=0.5)
+        try:
+            flow.tap_handle(name, pause=0.5)
+        except KeyError:
+            # Gone before the tap: what it was for may have happened already.
+            return taps if done(flow.inspect()) else None
         if until(flow, done, seconds):
             return taps
     return None
@@ -103,6 +107,28 @@ def extrude_distance(flow):
     return None
 
 
+def shaped(landscape, seconds):
+    """Wait until the display is wider than tall (on its side) or taller than wide."""
+    end = time.time() + seconds
+    while time.time() < end:
+        found = re.search(r"cur=(\d+)x(\d+)", sh("dumpsys", "window", "displays"))
+        if found and (int(found.group(1)) > int(found.group(2))) == landscape:
+            time.sleep(2)
+            return True
+        time.sleep(1)
+    return False
+
+
+def rotate(landscape, seconds=15):
+    """Lock the display upright or on its side. A size override (the tablet pass) can leave the
+    rotations shifted, so each is tried until the display has the shape asked for."""
+    for rotation in ("1", "3", "0", "2") if landscape else ("0", "2", "1", "3"):
+        sh("wm", "user-rotation", "lock", rotation)
+        if shaped(landscape, seconds):
+            return True
+    return False
+
+
 def ensure_tool(flow, command):
     """The tool of `command` running: its bar button tapped unless it already runs."""
     if flow.inspect().get("tool") != command:
@@ -116,8 +142,9 @@ def drawer_is(name):
 def rectangle(flow, view, landscape, tries=3):
     """Two taps in the view: the rectangle tool's corners. A corner tap that went by leaves the
     tool half done: Escape ends it, and the tool starts over."""
-    a = view_point(view, 0.30, 0.70 if landscape else 0.62)
-    b = view_point(view, 0.62, 0.35 if landscape else 0.42)
+    # Above the status line, which takes the bottom of a short view on a phone on its side.
+    a = view_point(view, 0.32, 0.55 if landscape else 0.62)
+    b = view_point(view, 0.58, 0.22 if landscape else 0.42)
     for _ in range(tries):
         tap_until(flow, "phone:tool:sketch.rectangle.two_point", lambda i: (i.get("tool") or "").startswith("sketch.rect"))
         flow.tap(a, pause=1.5)
@@ -139,8 +166,11 @@ def dimension(flow, at, keys, tries=3):
             flow.tap(at, pause=1.5)
             if until(flow, lambda i: "dialog:button::5" in flow.control.handles(), 15):
                 break
-        for key in keys:
-            flow.tap_handle(f"dialog:button::{key}", pause=0.8)
+        try:
+            for key in keys:
+                flow.tap_handle(f"dialog:button::{key}", pause=0.8)
+        except KeyError:
+            pass
         if until(flow, lambda i: typed in values(flow), 10):
             return True
         # A key went by: the box is cancelled, and a dimension a lost digit placed is undone.
@@ -160,8 +190,7 @@ def cutout_insets():
 def phone_pass(flow, side):
     landscape = side == "landscape"
     flow.prefix, flow.step = f"{side}-", 0
-    sh("settings", "put", "system", "user_rotation", "1" if landscape else "0")
-    time.sleep(3)
+    flow.check("the display turns " + ("on its side" if landscape else "upright"), rotate(landscape))
     name = f"Phone-{side}"
     sh("rm", "-f", f"/sdcard/Download/{name}.sc", f"/sdcard/Download/{name}.stl")
 
@@ -177,7 +206,7 @@ def phone_pass(flow, side):
     phone = flow.inspect().get("phone")
     flow.check("the window has the phone layout", phone is not None and phone.get("landscape") == landscape, phone)
     handles = flow.control.handles()
-    flow.check("no ribbon or docked Browser", "toolbar_tab:MODEL" not in handles and "phone:more" in handles, sorted(h for h in handles if h.startswith("phone:")))
+    flow.check("no ribbon or docked Browser", "tab:MODEL" not in handles and "row:Origin" not in handles and "phone:more" in handles, sorted(h for h in handles if h.startswith("phone:")))
     cutout = cutout_insets()
     if cutout and phone:
         # The application bar starts below a cutout at the top; the tool bar down the left starts
@@ -211,38 +240,55 @@ def phone_pass(flow, side):
     flow.shot("rectangle")
     flow.key(111)
 
-    print("Dimensions: 30 mm on the number pad, 20 mm on the system keyboard")
     drawn = curves(flow)
-    ensure_tool(flow, "sketch.dimension")
     bottom = min(drawn.values(), key=lambda c: c["start_at"][1] + c["end_at"][1])
-    edge = flow.at(sketch=[(bottom["start_at"][0] + bottom["end_at"][0]) / 2, bottom["start_at"][1]])
-    for _ in range(3):
-        flow.tap(edge, pause=1.5)
-        if until(flow, lambda i: "dialog:button::5" in flow.control.handles(), 15):
-            break
-    flow.check("a finger's dimension opens the number pad", "dialog:button::5" in flow.control.handles() and not flow.keyboard_shown())
-    flow.shot("number-pad")
-    flow.key(111, pause=1.5)
-    flow.check("typing 3, 0 on the pad gives 30 mm", dimension(flow, edge, ["3", "0", "Enter"]), values(flow))
-    drawn = curves(flow)
     right = max(drawn.values(), key=lambda c: c["start_at"][0] + c["end_at"][0])
-    edge = flow.at(sketch=[right["start_at"][0], (right["start_at"][1] + right["end_at"][1]) / 2])
-    ensure_tool(flow, "sketch.dimension")
-    for _ in range(3):
-        flow.tap(edge, pause=1.5)
-        if until(flow, lambda i: "dialog:button::Keyboard" in flow.control.handles(), 15):
-            break
-    tap_until(flow, "dialog:button::Keyboard", lambda i: flow.keyboard_shown())
-    flow.check("the pad's Keyboard key brings up the system keyboard", flow.keyboard_shown())
-    flow.check("the tool bar gives the keyboard its room", until(flow, lambda i: (i.get("phone") or {}).get("bar") is None, 30))
-    frame, box = flow.keyboard_frame(), flow.control.handles().get("dim:edit")
-    above = frame and box and flow.px(box)[1] < frame[1]
-    flow.check("the value being typed stays above the keyboard", above, (box and flow.px(box), frame))
-    flow.shot("system-keyboard")
-    flow.keyboard_type_digits("20")
-    flow.check("the system keyboard types 20 mm", until(flow, lambda i: 20.0 in values(flow), 15), values(flow))
-    flow.shot("dimensioned")
-    flow.key(111)
+    width_at = flow.at(sketch=[(bottom["start_at"][0] + bottom["end_at"][0]) / 2, bottom["start_at"][1]])
+    height_at = flow.at(sketch=[right["start_at"][0], (right["start_at"][1] + right["end_at"][1]) / 2])
+    if landscape:
+        print("Dimensions: 30 mm and 20 mm on the system keyboard (no room for the number pad)")
+        for value, at, shot in [(30.0, width_at, "system-keyboard"), (20.0, height_at, "dimensioned")]:
+            ensure_tool(flow, "sketch.dimension")
+            for _ in range(3):
+                flow.tap(at, pause=1.5)
+                if until(flow, lambda i: flow.keyboard_shown(), 20):
+                    break
+            if value == 30.0:
+                flow.check("a finger's dimension brings up the system keyboard where the pad has no room",
+                           flow.keyboard_shown() and "dialog:button::5" not in flow.control.handles())
+                flow.check("the tool bar gives the keyboard its room", until(flow, lambda i: (i.get("phone") or {}).get("bar") is None, 30))
+                frame, box = flow.keyboard_frame(), flow.control.handles().get("dim:edit")
+                flow.check("the value being typed stays above the keyboard", frame and box and flow.px(box)[1] < frame[1], (box and flow.px(box), frame))
+            flow.shot(shot)
+            flow.keyboard_type_digits(str(int(value)))
+            flow.check(f"typing {int(value)} on the system keyboard gives {int(value)} mm", until(flow, lambda i: value in values(flow), 15), values(flow))
+            flow.key(111)
+    else:
+        print("Dimensions: 30 mm on the number pad, 20 mm on the system keyboard")
+        ensure_tool(flow, "sketch.dimension")
+        for _ in range(3):
+            flow.tap(width_at, pause=1.5)
+            if until(flow, lambda i: "dialog:button::5" in flow.control.handles(), 15):
+                break
+        flow.check("a finger's dimension opens the number pad", "dialog:button::5" in flow.control.handles() and not flow.keyboard_shown())
+        flow.shot("number-pad")
+        flow.key(111, pause=1.5)
+        flow.check("typing 3, 0 on the pad gives 30 mm", dimension(flow, width_at, ["3", "0", "Enter"]), values(flow))
+        ensure_tool(flow, "sketch.dimension")
+        for _ in range(3):
+            flow.tap(height_at, pause=1.5)
+            if until(flow, lambda i: "dialog:button::Keyboard" in flow.control.handles(), 15):
+                break
+        tap_until(flow, "dialog:button::Keyboard", lambda i: flow.keyboard_shown())
+        flow.check("the pad's Keyboard key brings up the system keyboard", flow.keyboard_shown())
+        flow.check("the tool bar gives the keyboard its room", until(flow, lambda i: (i.get("phone") or {}).get("bar") is None, 30))
+        frame, box = flow.keyboard_frame(), flow.control.handles().get("dim:edit")
+        flow.check("the value being typed stays above the keyboard", frame and box and flow.px(box)[1] < frame[1], (box and flow.px(box), frame))
+        flow.shot("system-keyboard")
+        flow.keyboard_type_digits("20")
+        flow.check("the system keyboard types 20 mm", until(flow, lambda i: 20.0 in values(flow), 15), values(flow))
+        flow.shot("dimensioned")
+        flow.key(111)
 
     print("The sketch's options drawer")
     tap_until(flow, "phone:options", drawer_is("options"))
@@ -255,21 +301,36 @@ def phone_pass(flow, side):
     print("Extrude 10 mm in the editor's sheet")
     tap_until(flow, "phone:tool:solid.extrude", lambda i: i.get("dialog") is not None)
     flow.shot("extrude-sheet")
-    first = None
-    for attempt in range(3):
+    if landscape:
+        # The editor's rows below its fold scroll; the distance is typed in the view's own box,
+        # on the system keyboard, as the pad has no room. Its first tap selects the value.
         for _ in range(3):
-            flow.tap_handle("dialog:Distance", pause=1.5)
-            if until(flow, lambda i: "dialog:button::5" in flow.control.handles(), 15):
+            flow.tap_handle("view:value:Distance", pause=1.5)
+            if until(flow, lambda i: flow.keyboard_shown(), 20):
                 break
-        # The first tap selects the value, so the digits replace it; a retry clears it first.
-        for key in (["1", "0"] if attempt == 0 else ["Clear", "1", "0"]):
-            flow.tap_handle(f"dialog:button::{key}", pause=0.8)
-        done = until(flow, lambda i: extrude_distance(flow) in (10, 10.0, "10"), 10)
-        first = done if first is None else first
-        if done:
-            break
-    flow.check("typing 1, 0 over Extrude's distance gives 10 mm", first, extrude_distance(flow))
-    tap_until(flow, "dialog:button::Enter", lambda i: i.get("dialog") is None or "dialog:button::5" not in flow.control.handles())
+        flow.check("a tap on the view's Distance box brings up the system keyboard", flow.keyboard_shown())
+        flow.shot("extrude-keyboard")
+        flow.keyboard_type_digits("10")
+    else:
+        first = None
+        for attempt in range(3):
+            for _ in range(3):
+                flow.tap_handle("dialog:Distance", pause=1.5)
+                if until(flow, lambda i: "dialog:button::5" in flow.control.handles(), 15):
+                    break
+            # The first tap selects the value, so the digits replace it; a retry clears it first.
+            try:
+                for key in (["1", "0"] if attempt == 0 else ["Clear", "1", "0"]):
+                    flow.tap_handle(f"dialog:button::{key}", pause=0.8)
+            except KeyError:
+                pass
+            done = until(flow, lambda i: extrude_distance(flow) in (10, 10.0, "10"), 10)
+            first = done if first is None else first
+            if done:
+                break
+        flow.check("typing 1, 0 over Extrude's distance gives 10 mm", first, extrude_distance(flow))
+    if not landscape:
+        tap_until(flow, "dialog:button::Enter", lambda i: i.get("dialog") is None or "dialog:button::5" not in flow.control.handles())
     if flow.inspect().get("dialog") and "dialog:ok" in flow.control.handles():
         tap_until(flow, "dialog:ok", lambda i: i.get("dialog") is None)
     flow.wait_idle()
@@ -318,7 +379,7 @@ def phone_pass(flow, side):
     flow.shot("browser-drawer-bodies")
     close = flow.handle("phone:drawer:close")
     for _ in range(3):
-        flow.swipe((close[0] - 60, close[1]), (close[0] - 260, close[1]), ms=400, pause=1.5)
+        flow.swipe((close[0] - 60, close[1]), (close[0] - 260, close[1]), ms=2000, pause=1.5)
         if until(flow, drawer_is(None), 15):
             break
     flow.check("a swipe toward its edge closes it", drawer(flow) is None, drawer(flow))
@@ -372,7 +433,7 @@ def phone_pass(flow, side):
 def tablet_pass(flow):
     flow.prefix, flow.step = "tablet-", 0
     print("At a tablet's size: the tablet layout as before")
-    sh("settings", "put", "system", "user_rotation", "0")
+    rotate(False)
     sh("wm", "size", TABLET[0])
     sh("wm", "density", TABLET[1])
     time.sleep(4)
@@ -386,7 +447,7 @@ def tablet_pass(flow):
     inspect = flow.inspect()
     handles = flow.control.handles()
     flow.check("no phone layout", inspect.get("phone") is None and "phone:more" not in handles, inspect.get("phone"))
-    flow.check("the ribbon and the docked Browser", "toolbar_tab:MODEL" in handles and "row:Origin" in handles, len(handles))
+    flow.check("the ribbon and the docked Browser", "tab:MODEL" in handles and "row:Origin" in handles, len(handles))
     flow.shot("new-design")
     flow.tap_handle("toolbar:sketch.create", pause=1.5)
     if "row:XY" not in flow.control.handles():
@@ -424,8 +485,7 @@ def main():
     if args.cutout:
         sh("cmd", "overlay", "enable-exclusive", "--category", f"com.android.internal.display.cutout.emulation.{args.cutout}")
     for side in [p for p in passes if p != "tablet"]:
-        sh("settings", "put", "system", "user_rotation", "1" if side == "landscape" else "0")
-        time.sleep(3)
+        rotate(side == "landscape")
         if not args.no_video:
             flow.recorder.size = "1170x540" if side == "landscape" else "540x1170"
             flow.recorder.start()

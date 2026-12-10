@@ -2,9 +2,11 @@
 //! itself (a sketch tool's value box, a dialog's first value) asks the platform for text input,
 //! and on a touch screen that brings up the system keyboard over half the screen. While the app
 //! is used with a finger or a pen, a focused field asks for nothing until you tap it; then a
-//! value field gets the number pad under it, and any other text field the system keyboard. The
-//! pad's Keyboard key hands that field over to the system keyboard. A mouse keeps today's
-//! behaviour, and so does a hardware keyboard (its keys still reach the focused field).
+//! value field gets the number pad under it (in a window tall enough for it: a phone on its side
+//! has the system keyboard), and any other text field the system keyboard. The first tap selects
+//! the value, so what is typed replaces it. The pad's Keyboard key hands that field over to the
+//! system keyboard. A mouse keeps today's behaviour, and so does a hardware keyboard (its keys
+//! still reach the focused field).
 //!
 //! The pad's keys reach the field as the keys they stand for, next frame, so every field edits
 //! as if they were typed. The sketch dimension box draws its own pad (`dim_view`).
@@ -70,7 +72,8 @@ pub(crate) fn hold(app: &mut SolveApp, ctx: &egui::Context) {
                 s.fresh = None;
             }
         }
-        let wants_pad = s.tapped == Some(id) && s.keyboard != Some(id) && value;
+        // A window too short for the pad (a phone on its side) types on the system keyboard.
+        let wants_pad = s.tapped == Some(id) && s.keyboard != Some(id) && value && crate::ui_kit::number_pad_fits(ctx);
         if let Some(field) = field.filter(|_| wants_pad) {
             let (key, rect) = show_pad(ctx, field);
             pad = Some((rect, field));

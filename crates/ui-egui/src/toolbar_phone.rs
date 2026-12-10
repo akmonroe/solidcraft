@@ -103,7 +103,6 @@ pub(crate) fn bar(app: &mut SolveApp, ui: &mut egui::Ui, frame: &Frame) {
     let look = Look { icon: Drawer::Tools.icon(), label: tr!("ui.app_bar_more"), enabled: true, on: app.phone.open() == Some(Drawer::Tools), accent: false };
     let more_clicked = slot(ui, more, &look).clicked();
     crate::scenario::publish_target("phone:more", more);
-    drop(panels);
     if let Some((node, rect)) = run {
         app.activate_ribbon_node(ui.ctx(), &node, Some(rect));
     }
@@ -219,7 +218,6 @@ pub(crate) fn sheet(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
             });
         }
     });
-    drop(panels);
     if let Some((item, rect)) = picked {
         dispatch_ribbon_menu(app, ui, &item, Some(rect));
         return true;

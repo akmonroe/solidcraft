@@ -208,23 +208,29 @@ class Flow:
         found = re.search(r"touchable region=SkRegion\(\((\d+),(\d+),(\d+),(\d+)\)\)", sh("dumpsys", "window", "InputMethod"))
         return tuple(int(v) for v in found.groups()) if found else None
 
+    def smallest_width_dp(self):
+        size = sh("wm", "size").strip().splitlines()[-1].split(":")[-1].strip().split("x")
+        density = int(sh("wm", "density").strip().splitlines()[-1].split(":")[-1].strip())
+        return min(int(size[0]), int(size[1])) * 160 / density
+
     def keyboard_type_digits(self, digits):
-        """Type digits and Enter on the keyboard's symbols layout: four rows (the app's field asks
-        for no suggestions, but a strip of them or of hints may sit above them); the digits are
-        the first row's first ten keys of eleven, Enter ends the second."""
+        """Type digits on the keyboard's symbols layout, then Enter. On a phone, either way up, the
+        keyboard is four rows of ten keys, the digits the symbols' first row, and Enter is pressed
+        as the key it is (on its side the keyboard's own Enter can sit under the navigation bar).
+        On a tablet: four rows (the app's field asks for no suggestions, but a strip of them or of
+        hints may sit above them); the digits are the first row's first ten keys of eleven, Enter
+        ends the second."""
         frame = self.keyboard_frame()
         if not frame:
             return False
         left, top, right, bottom = frame
-        if bottom - top > (right - left) * 0.45:
-            # A phone held upright: four rows of ten keys fill the keyboard, the digits the first
-            # row of its symbols, Enter the last row's last key.
+        if self.smallest_width_dp() < 600:
             row, key = (bottom - top) / 4, (right - left) / 10
             at = lambda column, r: (left + (column + 0.5) * key, top + (r + 0.5) * row)  # noqa: E731
             self.tap_px(*at(0.0, 3), pause=0.8)  # ?123
             for d in digits:
                 self.tap_px(*at((int(d) - 1) % 10, 0), pause=0.5)
-            self.tap_px(*at(8.75, 3), pause=1.2)  # Enter
+            self.key(66, pause=1.2)  # Enter
             return True
         rows = min(bottom - top, (right - left) * 0.26)
         strip = bottom - top - rows
@@ -275,7 +281,7 @@ class Flow:
             self.wait_idle()
         return ok
 
-    def menu(self, *items, tries=3):
+    def menu(self, *items, tries=4):
         """File, then each item in turn; a tap that went by unanswered (a slow device's frame) is
         tapped again once what it opens has not come."""
         steps = ["appbar:file"] + [f"menu:{item}" for item in items]

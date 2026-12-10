@@ -192,6 +192,8 @@ fn a_feature_editor_is_a_bottom_sheet_a_swipe_folds_and_on_its_side_a_sheet_at_t
     assert!((sheet.left() - (f.view.left() + margin)).abs() < 1.5, "a margin in from the left: {sheet:?}");
     assert!(sheet.right() <= f.view.right() - margin && sheet.right() >= f.view.right() - margin - 3.0, "and the right: {sheet:?}");
     assert!(sheet.height() <= f.view.height() * 0.56, "leaving the model in view: {sheet:?}");
+    let scene = h.app.viewport.rect.expect("the view");
+    assert!(scene.bottom() <= sheet.top() + 0.5 && scene.top() == f.view.top(), "the view draws above the sheet: {scene:?} {sheet:?}");
     let title = handle_at("dialog:title").expect("its title");
     h.step(&json!({"drag": [[title.x, title.y], [title.x, title.y + 80.0]], "steps": 8})).unwrap();
     h.frames(6);
@@ -209,6 +211,8 @@ fn a_feature_editor_is_a_bottom_sheet_a_swipe_folds_and_on_its_side_a_sheet_at_t
     let sheet = h.app.viewport.dialog_rect.expect("the Extrude sheet");
     assert!(f.landscape && sheet.right() <= f.view.right() && sheet.right() > f.view.right() - 2.0 * margin - 1.0, "at the right: {sheet:?} {f:?}");
     assert!(sheet.width() <= f.view.width() * 0.56, "half the view: {sheet:?}");
+    let scene = h.app.viewport.rect.expect("the view");
+    assert!(scene.right() <= sheet.left() + 0.5 && scene.left() == f.view.left(), "and the view beside it: {scene:?} {sheet:?}");
 }
 
 #[test]

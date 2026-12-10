@@ -1331,7 +1331,7 @@ the last module frame's settled trees. Hidden modules are described on demand. T
 keep their message IDs and arguments. Look up an ID in `strings` for the text in the current
 locale, with its arguments applied. If the returned trees use the same ID with different
 arguments, its entry is the translated template and each occurrence carries its own arguments.
-Label-keyed handles such as `dialog:<label>` will be retired over time.
+Label-keyed handles such as `dialog:<label>` will be retired over time. A value box in the view (the distance a tool shows beside the model) is `view:value:<label>` (`view:value:Distance`).
 
 With the status bar enabled and a design open, read the status line, activate its Units
 action using the reported instance, then read the updated tree.

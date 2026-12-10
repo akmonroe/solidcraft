@@ -2531,6 +2531,12 @@ fn number_pad(app: &mut SolveApp, ui: &mut egui::Ui, e: &mut Edit, id: egui::Id)
         PAD_AT.set(None);
         return (None, false);
     }
+    // A window too short for the pad (a phone on its side): the system keyboard types instead.
+    if !crate::ui_kit::number_pad_fits(ui.ctx()) {
+        PAD_AT.set(None);
+        crate::touch_keyboard::allow(ui.ctx(), id);
+        return (None, false);
+    }
     ui.ctx().output_mut(|o| o.ime = None);
     let (key, rect) = crate::ui_kit::number_pad(ui);
     PAD_AT.set(Some((e.opened, rect)));

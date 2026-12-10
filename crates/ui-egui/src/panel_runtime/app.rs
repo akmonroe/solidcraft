@@ -1869,7 +1869,7 @@ impl crate::SolveApp {
             crate::phone::prepare(self, ui.ctx(), render_domain)
         });
         let prepared = phone.is_none() && self.prepare_workspace_panels(ui, render_domain, true);
-        let scene_rect = phone.map_or(render_domain, |frame| frame.view);
+        let scene_rect = phone.map_or(render_domain, |frame| crate::phone::scene(self, &frame));
         self.shell.content = Some(scene_rect);
         if scene_rect.is_positive() && scene_rect.is_finite() {
             crate::preview::update(self, ui.ctx());

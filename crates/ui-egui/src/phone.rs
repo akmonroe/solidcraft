@@ -230,6 +230,22 @@ pub(crate) fn editor_place(app: &SolveApp) -> Option<EditorPlace> {
     })
 }
 
+/// The 3D view's room: the frame's view less a feature editor's sheet, so the model the editor
+/// works on stays in sight above it (beside it on a phone on its side). The sheet is placed from
+/// the frame, not from this room, so the two never chase each other.
+pub(crate) fn scene(app: &SolveApp, frame: &Frame) -> Rect {
+    let mut view = frame.view;
+    let sheet = app.dialog.as_ref().and(app.viewport.dialog_rect).filter(|r| r.is_positive() && r.is_finite() && r.intersects(view));
+    if let Some(sheet) = sheet {
+        if frame.landscape {
+            view.max.x = sheet.left().max(view.left() + view.width() * 0.3);
+        } else {
+            view.max.y = sheet.top().max(view.top() + view.height() * 0.3);
+        }
+    }
+    view
+}
+
 /// The host's word for this frame: the window is phone-sized, and the system keyboard is up.
 pub(crate) fn set(app: &mut SolveApp, on: bool, keyboard: bool) {
     if app.phone.on != on {
@@ -336,7 +352,9 @@ fn edge_buttons(app: &mut SolveApp, ctx: &egui::Context, frame: &Frame) {
     let column = frame.edge_buttons(drawers.len());
     let gap = Tokens::get().space_4;
     let mut clicked = None;
-    Container::new(ctx, Surface::Navigation).area(egui::Id::unique("sc_phone_edge")).fixed_pos(column.min).constrain(false).show(ctx, |ui| {
+    // Beside the view's own controls, under the boxes, popups and windows drawn over the view.
+    let area = Container::new(ctx, Surface::Navigation).area(egui::Id::unique("sc_phone_edge")).order(egui::Order::Background);
+    area.fixed_pos(column.min).constrain(false).show(ctx, |ui| {
         // The area is as big as its buttons, so it is the layer on top over them.
         ui.set_min_size(column.size());
         for (i, drawer) in drawers.iter().enumerate() {

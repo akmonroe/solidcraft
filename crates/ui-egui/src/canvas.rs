@@ -1971,6 +1971,7 @@ fn value_box_full(
                     ui.label(caption);
                 }
                 let r = crate::ui_kit::canvas_value_field(ui, id, value, keep_tab, hint);
+                crate::scenario::publish_target(&format!("view:value:{label}"), r.rect);
                 crate::params_dialog::complete(ui, &r, value);
                 if select_all {
                     r.request_focus();
