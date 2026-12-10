@@ -3,7 +3,7 @@
 //! split screen) says so every frame ([`SolveApp::set_phone_layout`]). The view then takes the
 //! window under the application bar. The ribbon becomes the tool bar along the bottom (down the
 //! left in landscape, where height is short), whose last button opens every tool of the tab
-//! (`toolbar::phone`). The Browser, History and the sketch's options open as drawers and sheets
+//! (`toolbar::phone`). The Browser, History, Assistant, and the sketch's options open as drawers and sheets
 //! from buttons at the view's edge; tapping outside, a swipe toward their edge, their close button
 //! and Back close them. Feature editors are sheets: along the bottom in portrait, where a swipe
 //! down folds one to its title and actions, and along the right in landscape. Docked panels, the
@@ -46,6 +46,8 @@ pub(crate) enum Drawer {
     Options,
     /// Every tool of the tab, from the tool bar's More.
     Tools,
+    /// The AI Assistant chat (the Assistant panel of a wider window).
+    Assistant,
 }
 
 impl Drawer {
@@ -55,6 +57,7 @@ impl Drawer {
             Self::History => "phone:history",
             Self::Options => "phone:options",
             Self::Tools => "phone:more",
+            Self::Assistant => "phone:assistant",
         }
     }
 
@@ -64,6 +67,7 @@ impl Drawer {
             Self::History => tr!("ui.history_title"),
             Self::Options => tr!("ui.palette_sketch_options"),
             Self::Tools => tr!("ui.app_bar_more"),
+            Self::Assistant => tr!("ui.assistant"),
         }
     }
 
@@ -73,6 +77,7 @@ impl Drawer {
             Self::History => "timeline_1d",
             Self::Options => "nav_settings",
             Self::Tools => "dots",
+            Self::Assistant => "assistant",
         }
     }
 }
@@ -152,6 +157,8 @@ impl Frame {
             Drawer::History => Edge::Bottom,
             Drawer::Tools if self.landscape => Edge::Left,
             Drawer::Tools => Edge::Bottom,
+            Drawer::Assistant if self.landscape => Edge::Left,
+            Drawer::Assistant => Edge::Bottom,
         }
     }
 
@@ -167,6 +174,10 @@ impl Frame {
             Drawer::History => bottom(view.height() * 0.5),
             Drawer::Tools if self.landscape => Rect::from_min_size(view.min, vec2((view.width() * 0.6).min(SIDE_WIDTH * 1.25), view.height())),
             Drawer::Tools => bottom(view.height() * 0.7),
+            Drawer::Assistant if self.landscape => {
+                Rect::from_min_size(view.min, vec2((view.width() * 0.6).min(SIDE_WIDTH * 1.25), view.height()))
+            }
+            Drawer::Assistant => bottom(view.height() * 0.7),
         }
     }
 
@@ -263,15 +274,53 @@ pub(crate) fn toggle(app: &mut SolveApp, drawer: Drawer) {
     if app.phone.open == Some(drawer) {
         close(app);
     } else {
-        app.phone.open = Some(drawer);
-        app.phone.shown = Some(drawer);
-        app.phone.pull = 0.0;
-        app.phone.context = Some(context(app));
+        open(app, drawer);
+    }
+}
+
+/// Show `drawer` without closing when the same drawer is already open.
+pub(crate) fn reveal(app: &mut SolveApp, drawer: Drawer) {
+    if app.phone.open == Some(drawer) {
+        if drawer == Drawer::Assistant {
+            app.agent_chat.open = true;
+        }
+        return;
+    }
+    open(app, drawer);
+}
+
+/// Whether the application bar's Assistant control should look open on the phone layout.
+pub(crate) fn assistant_app_bar_open(app: &SolveApp) -> bool {
+    if app.phone.on && crate::agent_chat::shown(app) && !app.preferences.agent_chat_popped {
+        app.phone.open == Some(Drawer::Assistant)
+    } else {
+        app.agent_chat.open
+    }
+}
+
+fn open(app: &mut SolveApp, drawer: Drawer) {
+    if app.phone.open == Some(Drawer::Assistant) {
+        app.agent_chat.open = false;
+    }
+    app.phone.open = Some(drawer);
+    app.phone.shown = Some(drawer);
+    app.phone.pull = 0.0;
+    app.phone.context = Some(context(app));
+    if drawer == Drawer::Assistant {
+        app.agent_chat.open = true;
     }
 }
 
 pub(crate) fn close(app: &mut SolveApp) {
+    if app.phone.open == Some(Drawer::Assistant) {
+        app.agent_chat.open = false;
+    }
     app.phone.open = None;
+}
+
+/// The Assistant drawer is shown (open or sliding).
+pub(crate) fn assistant_drawer_shown(app: &SolveApp) -> bool {
+    app.phone.on && matches!(app.phone.shown, Some(Drawer::Assistant))
 }
 
 fn context(app: &SolveApp) -> (Option<u64>, Option<&'static str>, bool) {
@@ -286,10 +335,11 @@ fn available(app: &SolveApp, drawer: Drawer) -> bool {
         Drawer::History => history,
         Drawer::Options => options,
         Drawer::Tools => true,
+        Drawer::Assistant => crate::agent_chat::shown(app),
     }
 }
 
-const EDGE_DRAWERS: [Drawer; 3] = [Drawer::Browser, Drawer::History, Drawer::Options];
+const EDGE_DRAWERS: [Drawer; 4] = [Drawer::Browser, Drawer::History, Drawer::Options, Drawer::Assistant];
 
 /// Lay this frame out under the application bar, before the view draws: what the chrome covers
 /// is registered first, so the view's navigation and picking leave it alone. Returns the frame.
@@ -523,6 +573,12 @@ fn contents(app: &mut SolveApp, ui: &mut egui::Ui, drawer: Drawer, frame: &Frame
             if crate::toolbar::phone::sheet(app, ui) {
                 close(app);
             }
+        }
+        Drawer::Assistant => {
+            use solidcraft_engine::panels::Flow;
+            let ctx = ui.ctx().clone();
+            crate::agent_chat::poll(app, &ctx);
+            crate::agent_chat::shared_content(app, ui, Flow::Tall);
         }
     }
 }

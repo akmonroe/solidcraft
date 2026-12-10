@@ -435,6 +435,16 @@ pub fn reveal(app: &mut SolveApp) {
 fn toggle_or_reveal(app: &mut SolveApp, only_show: bool) {
     use solidcraft_engine::panels::{LayoutAction, Mutation};
 
+    if app.phone.active() && super::shown(app) && !app.preferences.agent_chat_popped {
+        let drawer = crate::phone::Drawer::Assistant;
+        if only_show {
+            crate::phone::reveal(app, drawer);
+        } else {
+            crate::phone::toggle(app, drawer);
+        }
+        return;
+    }
+
     let shared = app.panel_runtime().filter(|_| !app.preferences.agent_chat_popped).and_then(|runtime| {
         let layout = runtime.layout().layout();
         let panel = layout.instances.iter().find(|panel| panel.kind.0 == "solidcraft.assistant")?;

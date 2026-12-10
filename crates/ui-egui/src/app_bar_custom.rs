@@ -421,7 +421,7 @@ fn control<'a>(app: &'a SolveApp, id: &'a str, version: &'a str) -> Control<'a> 
         "file" => Control::File { label: tr!(app, "ui.file"), enabled: true, open: false },
         "report" => Control::Report { label: tr!(app, "ui.report_a_bug"), labelled: true },
         "version" => Control::Version(version),
-        "assistant" => Control::Assistant { state: crate::toolbar::assistant_state(app), open: app.agent_chat.open },
+        "assistant" => Control::Assistant { state: crate::toolbar::assistant_state(app), open: crate::phone::assistant_app_bar_open(app) },
         "donate" | "discord" => {
             if let Some(link) = crate::links::by_id(if id == "donate" { "kofi" } else { id }) {
                 Control::Pill {
