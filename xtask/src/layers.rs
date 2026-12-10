@@ -155,6 +155,8 @@ pub const TABLE: &[(&str, Class)] = &[
     ("cli", Class::Exempt),
     ("quicklook", Class::Exempt),
     ("web", Class::Exempt),
+    // the Android app (docs/android.md)
+    ("android", Class::Exempt),
     // the UI kit's component gallery (docs.solidcraft.io/kit/), desktop and browser
     ("ui-kit-gallery", Class::Exempt),
     ("xtask", Class::Exempt),

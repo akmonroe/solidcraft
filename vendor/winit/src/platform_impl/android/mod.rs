@@ -6,7 +6,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use android_activity::input::{InputEvent, KeyAction, Keycode, MotionAction};
+use android_activity::input::{
+    Axis, Button, ButtonState, InputEvent, KeyAction, Keycode, MetaState, MotionAction, Source,
+    ToolType,
+};
 use android_activity::{
     AndroidApp, AndroidAppWaker, ConfigurationRef, InputStatus, MainEvent, Rect,
 };
@@ -18,6 +21,8 @@ use crate::error;
 use crate::error::EventLoopError;
 use crate::event::{self, Force, InnerSizeWriter, StartCause};
 use crate::event_loop::{self, ActiveEventLoop as RootAEL, ControlFlow, DeviceEvents};
+use crate::keyboard::ModifiersState;
+use crate::platform::android::{PointerReading, PointerTool};
 use crate::platform::pump_events::PumpStatus;
 use crate::platform_impl::Fullscreen;
 use crate::window::{
@@ -33,6 +38,110 @@ pub(crate) use crate::cursor::{
 pub(crate) use crate::icon::NoIcon as PlatformIcon;
 
 static HAS_FOCUS: AtomicBool = AtomicBool::new(true);
+
+/// SolidCraft: each touch's latest reading (`platform::android::touch_reading`), at most
+/// [`MAX_READINGS`] touches, the oldest forgotten first.
+static TOUCH_READINGS: Mutex<Vec<(u64, PointerReading)>> = Mutex::new(Vec::new());
+/// SolidCraft: the reading of the tool behind the cursor (`platform::android::cursor_reading`).
+static CURSOR_READING: Mutex<Option<PointerReading>> = Mutex::new(None);
+const MAX_READINGS: usize = 32;
+
+fn note_touch_reading(id: u64, reading: PointerReading) {
+    let Ok(mut readings) = TOUCH_READINGS.lock() else { return };
+    if let Some(slot) = readings.iter_mut().find(|(touch, _)| *touch == id) {
+        slot.1 = reading;
+        return;
+    }
+    if readings.len() >= MAX_READINGS {
+        readings.remove(0);
+    }
+    readings.push((id, reading));
+}
+
+fn note_cursor_reading(reading: PointerReading) {
+    if let Ok(mut cursor) = CURSOR_READING.lock() {
+        *cursor = Some(reading);
+    }
+}
+
+pub(crate) fn touch_reading(id: u64) -> Option<PointerReading> {
+    TOUCH_READINGS.lock().ok()?.iter().find(|(touch, _)| *touch == id).map(|(_, reading)| *reading)
+}
+
+pub(crate) fn cursor_reading() -> Option<PointerReading> {
+    *CURSOR_READING.lock().ok()?
+}
+
+/// SolidCraft: a pointer's tool and the readings winit's events leave out.
+fn pointer_reading(pointer: &android_activity::input::Pointer<'_>, buttons: ButtonState) -> PointerReading {
+    let tool = match pointer.tool_type() {
+        ToolType::Finger => PointerTool::Finger,
+        ToolType::Stylus => PointerTool::Stylus,
+        ToolType::Eraser => PointerTool::Eraser,
+        ToolType::Mouse => PointerTool::Mouse,
+        ToolType::Palm => PointerTool::Palm,
+        _ => PointerTool::Unknown,
+    };
+    let pen = matches!(tool, PointerTool::Stylus | PointerTool::Eraser);
+    let axis = |axis: Axis| Some(pointer.axis_value(axis)).filter(|v| pen && v.is_finite());
+    PointerReading { tool, tilt: axis(Axis::Tilt), orientation: axis(Axis::Orientation), buttons: buttons.0 }
+}
+
+/// SolidCraft: the modifier keys a key or motion event says are held.
+fn modifiers_of(meta: MetaState) -> ModifiersState {
+    let mut state = ModifiersState::empty();
+    state.set(ModifiersState::SHIFT, meta.shift_on());
+    state.set(ModifiersState::CONTROL, meta.ctrl_on());
+    state.set(ModifiersState::ALT, meta.alt_on());
+    state.set(ModifiersState::SUPER, meta.meta_on());
+    state
+}
+
+/// SolidCraft: a mouse button's bit in [`EventLoop::mouse_buttons`].
+fn mouse_button_bit(button: event::MouseButton) -> u32 {
+    match button {
+        event::MouseButton::Left => 1,
+        event::MouseButton::Right => 2,
+        event::MouseButton::Middle => 4,
+        event::MouseButton::Back => 8,
+        event::MouseButton::Forward => 16,
+        event::MouseButton::Other(_) => 0,
+    }
+}
+
+/// SolidCraft: the mouse buttons a button state holds, with the bit each has in it.
+fn held_mouse_buttons(state: ButtonState) -> Vec<event::MouseButton> {
+    let mut held = Vec::new();
+    if state.primary() {
+        held.push(event::MouseButton::Left);
+    }
+    if state.secondary() || state.stylus_primary() {
+        held.push(event::MouseButton::Right);
+    }
+    if state.teriary() || state.stylus_secondary() {
+        held.push(event::MouseButton::Middle);
+    }
+    if state.back() {
+        held.push(event::MouseButton::Back);
+    }
+    if state.forward() {
+        held.push(event::MouseButton::Forward);
+    }
+    held
+}
+
+/// SolidCraft: the mouse button an `ACTION_BUTTON_PRESS`/`RELEASE` is about. A pen's barrel
+/// buttons are its right and middle buttons.
+fn action_mouse_button(button: Button) -> Option<event::MouseButton> {
+    Some(match button {
+        Button::Primary => event::MouseButton::Left,
+        Button::Secondary | Button::StylusPrimary => event::MouseButton::Right,
+        Button::Tertiary | Button::StylusSecondary => event::MouseButton::Middle,
+        Button::Back => event::MouseButton::Back,
+        Button::Forward => event::MouseButton::Forward,
+        _ => return None,
+    })
+}
 
 /// Returns the minimum `Option<Duration>`, taking into account that `None`
 /// equates to an infinite timeout, not a zero timeout (so can't just use
@@ -143,6 +252,12 @@ pub struct EventLoop<T: 'static> {
     cause: StartCause,
     ignore_volume_keys: bool,
     combining_accent: Option<char>,
+    /// SolidCraft: the modifier keys held, as the last key or motion event said
+    /// (`ModifiersChanged` is sent when it changes).
+    modifiers: ModifiersState,
+    /// SolidCraft: the mouse buttons reported pressed and not yet released
+    /// ([`mouse_button_bit`]).
+    mouse_buttons: u32,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -192,6 +307,8 @@ impl<T: 'static> EventLoop<T> {
             cause: StartCause::Init,
             ignore_volume_keys: attributes.ignore_volume_keys,
             combining_accent: None,
+            modifiers: ModifiersState::empty(),
+            mouse_buttons: 0,
         })
     }
 
@@ -287,9 +404,12 @@ impl<T: 'static> EventLoop<T> {
                     warn!("TODO: forward onStop notification to application");
                 },
                 MainEvent::Destroy => {
-                    // XXX: maybe exit mainloop to drop things before being
-                    // killed by the OS?
-                    warn!("TODO: forward onDestroy notification to application");
+                    // SolidCraft: the Activity's `onDestroy` waits on the Java main thread until
+                    // `android_main` returns, so the loop ends here (the application sees
+                    // `LoopExiting`) instead of running on into an "Application Not
+                    // Responding" stop.
+                    debug!("App Destroyed - exiting the event loop");
+                    self.window_target.p.exit();
                 },
                 MainEvent::InsetsChanged { .. } => {
                     // XXX: how to forward this state to applications?
@@ -376,6 +496,12 @@ impl<T: 'static> EventLoop<T> {
             InputEvent::MotionEvent(motion_event) => {
                 let window_id = window::WindowId(WindowId);
                 let device_id = event::DeviceId(DeviceId(motion_event.device_id()));
+                self.note_modifiers(modifiers_of(motion_event.meta_state()), callback);
+                // SolidCraft: a mouse (or a touchpad driving the mouse pointer), a pen hovering,
+                // a wheel and the buttons of either are the cursor's events, not touches.
+                if self.cursor_motion_event(motion_event, device_id, callback) {
+                    return input_status;
+                }
 
                 let phase = match motion_event.action() {
                     MotionAction::Down | MotionAction::PointerDown => {
@@ -408,6 +534,10 @@ impl<T: 'static> EventLoop<T> {
                             "Input event {device_id:?}, {phase:?}, loc={location:?}, \
                              pointer={pointer:?}"
                         );
+                        note_touch_reading(
+                            pointer.pointer_id() as u64,
+                            pointer_reading(&pointer, motion_event.button_state()),
+                        );
                         let event = event::Event::WindowEvent {
                             window_id,
                             event: event::WindowEvent::Touch(event::Touch {
@@ -434,6 +564,7 @@ impl<T: 'static> EventLoop<T> {
                         input_status = InputStatus::Unhandled
                     },
                     keycode => {
+                        self.note_modifiers(modifiers_of(key.meta_state()), callback);
                         let state = match key.action() {
                             KeyAction::Down => event::ElementState::Pressed,
                             KeyAction::Up => event::ElementState::Released,
@@ -479,6 +610,131 @@ impl<T: 'static> EventLoop<T> {
         }
 
         input_status
+    }
+
+    /// SolidCraft: deliver one window event of the app's one window.
+    fn send_window_event<F>(&self, event: event::WindowEvent, callback: &mut F)
+    where
+        F: FnMut(event::Event<T>, &RootAEL),
+    {
+        callback(event::Event::WindowEvent { window_id: window::WindowId(WindowId), event }, self.window_target());
+    }
+
+    /// SolidCraft: `ModifiersChanged` when the modifier keys an input event says are held differ
+    /// from those the last one said. winit sends none on Android otherwise, so shortcuts typed on
+    /// a hardware keyboard reached applications without their Ctrl or Shift.
+    fn note_modifiers<F>(&mut self, modifiers: ModifiersState, callback: &mut F)
+    where
+        F: FnMut(event::Event<T>, &RootAEL),
+    {
+        if modifiers == self.modifiers {
+            return;
+        }
+        self.modifiers = modifiers;
+        self.send_window_event(event::WindowEvent::ModifiersChanged(modifiers.into()), callback);
+    }
+
+    /// SolidCraft: a mouse button pressed or released, sent once per change.
+    fn mouse_button<F>(&mut self, device_id: event::DeviceId, button: event::MouseButton, pressed: bool, callback: &mut F)
+    where
+        F: FnMut(event::Event<T>, &RootAEL),
+    {
+        let bit = mouse_button_bit(button);
+        if bit == 0 || (self.mouse_buttons & bit != 0) == pressed {
+            return;
+        }
+        if pressed {
+            self.mouse_buttons |= bit;
+        } else {
+            self.mouse_buttons &= !bit;
+        }
+        let state = if pressed { event::ElementState::Pressed } else { event::ElementState::Released };
+        self.send_window_event(event::WindowEvent::MouseInput { device_id, state, button }, callback);
+    }
+
+    /// SolidCraft: the cursor's events of a motion event. A pen or a mouse hovering moves the
+    /// cursor (`CursorEntered`, `CursorMoved`, `CursorLeft`); a wheel scrolls where the cursor is
+    /// (`MouseWheel`); a mouse, or a touchpad driving the mouse pointer, moves the cursor and
+    /// presses its buttons (`MouseInput`) instead of touching. Fingers and a pen's tip stay
+    /// touches. Returns whether the event was the cursor's.
+    fn cursor_motion_event<F>(
+        &mut self,
+        motion_event: &android_activity::input::MotionEvent<'_>,
+        device_id: event::DeviceId,
+        callback: &mut F,
+    ) -> bool
+    where
+        F: FnMut(event::Event<T>, &RootAEL),
+    {
+        let action = motion_event.action();
+        let index = motion_event.pointer_index();
+        if index >= motion_event.pointer_count() {
+            return false;
+        }
+        let pointer = motion_event.pointer_at_index(index);
+        let reading = pointer_reading(&pointer, motion_event.button_state());
+        let mouse = reading.tool == PointerTool::Mouse || matches!(motion_event.source(), Source::Mouse);
+        let hover = matches!(action, MotionAction::HoverEnter | MotionAction::HoverMove | MotionAction::HoverExit);
+        if !mouse && !hover && action != MotionAction::Scroll {
+            return false;
+        }
+        note_cursor_reading(reading);
+        let position = PhysicalPosition { x: f64::from(pointer.x()), y: f64::from(pointer.y()) };
+        let moved = event::WindowEvent::CursorMoved { device_id, position };
+        match action {
+            MotionAction::HoverEnter => {
+                self.send_window_event(event::WindowEvent::CursorEntered { device_id }, callback);
+                self.send_window_event(moved, callback);
+            },
+            MotionAction::HoverMove | MotionAction::Move => self.send_window_event(moved, callback),
+            MotionAction::HoverExit => {
+                self.send_window_event(moved, callback);
+                self.send_window_event(event::WindowEvent::CursorLeft { device_id }, callback);
+            },
+            MotionAction::Scroll => {
+                self.send_window_event(moved, callback);
+                // Android's axes are positive up and right; winit's lines are positive where
+                // the content moves: down and right for a wheel turned away and to the left.
+                let (h, v) = (pointer.axis_value(Axis::Hscroll), pointer.axis_value(Axis::Vscroll));
+                if h.is_finite() && v.is_finite() && (h != 0.0 || v != 0.0) {
+                    let delta = event::MouseScrollDelta::LineDelta(-h, v);
+                    self.send_window_event(
+                        event::WindowEvent::MouseWheel { device_id, delta, phase: event::TouchPhase::Moved },
+                        callback,
+                    );
+                }
+            },
+            MotionAction::Down | MotionAction::PointerDown => {
+                self.send_window_event(moved, callback);
+                let held = held_mouse_buttons(motion_event.button_state());
+                if held.is_empty() {
+                    self.mouse_button(device_id, event::MouseButton::Left, true, callback);
+                }
+                for button in held {
+                    self.mouse_button(device_id, button, true, callback);
+                }
+            },
+            MotionAction::ButtonPress | MotionAction::ButtonRelease => {
+                if let Some(button) = action_mouse_button(motion_event.action_button()) {
+                    self.send_window_event(moved, callback);
+                    self.mouse_button(device_id, button, action == MotionAction::ButtonPress, callback);
+                }
+            },
+            MotionAction::Up | MotionAction::PointerUp | MotionAction::Cancel => {
+                self.send_window_event(moved, callback);
+                for button in [
+                    event::MouseButton::Left,
+                    event::MouseButton::Right,
+                    event::MouseButton::Middle,
+                    event::MouseButton::Back,
+                    event::MouseButton::Forward,
+                ] {
+                    self.mouse_button(device_id, button, false, callback);
+                }
+            },
+            _ => {},
+        }
+        true
     }
 
     pub fn run<F>(mut self, event_handler: F) -> Result<(), EventLoopError>

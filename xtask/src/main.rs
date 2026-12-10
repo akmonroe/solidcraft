@@ -242,6 +242,9 @@ commands:
                   matrix workers across the binaries in flight; explicit RUST_TEST_THREADS and
                   ACTION_MATRIX_JOBS overrides still win
   wasm            cargo check every library crate and the web app for wasm32-unknown-unknown
+  android         cargo clippy the Android app and its graph for aarch64-linux-android and
+                  x86_64-linux-android (-D warnings), with the NDK scripts/android/env.sh pins
+                  (scripts/android/setup-sdk.sh installs it; ANDROID_NDK_ROOT overrides it)
   web-offline [DIR]
                   write the web build's service worker (sw.js: offline use, updates); run by
                   Trunk after release builds of apps/solidcraft-web, or on a built site in DIR
@@ -343,6 +346,7 @@ fn main() -> ExitCode {
         Some("plugin-examples") => plugin_examples::run(&root(), rest.contains(&"--run")),
         Some("plugin-ui") => cmd_plugin_ui(),
         Some("wasm") => cmd_wasm(),
+        Some("android") => cmd_android(),
         Some("web-offline") => web_offline::run(&root(), rest.first().copied()),
         Some("web-offline-test") => {
             let site = rest.iter().position(|a| *a == "--site").and_then(|i| rest.get(i + 1)).copied();
@@ -780,6 +784,63 @@ fn cmd_wasm() -> Result<(), String> {
     let (c, n) = wasm_check()?;
     run(c, &format!("cargo check --target wasm32-unknown-unknown ({n} crates)"))?;
     println!("wasm: {n} crates build for wasm32-unknown-unknown");
+    Ok(())
+}
+
+/// The Android app's code is all behind `cfg(target_os = "android")`, which a host clippy never
+/// compiles: this clippy for the app's two targets is the only one it gets (docs/android.md).
+/// C build scripts (ring, zstd) compile with the NDK's clang for the app's oldest Android.
+fn cmd_android() -> Result<(), String> {
+    let root = root();
+    let env = std::fs::read_to_string(root.join("scripts/android/env.sh")).map_err(|e| format!("scripts/android/env.sh: {e}"))?;
+    let pinned = |key: &str| {
+        env.lines()
+            .find_map(|l| l.trim().strip_prefix(&format!("export {key}=\"")).and_then(|v| v.strip_suffix('"')).map(str::to_string))
+            .ok_or_else(|| format!("scripts/android/env.sh names no {key}"))
+    };
+    let (ndk_version, min_sdk) = (pinned("SC_ANDROID_NDK")?, pinned("SC_ANDROID_MIN_SDK")?);
+    let ndk = match std::env::var_os("ANDROID_NDK_ROOT").filter(|v| !v.is_empty()) {
+        Some(ndk) => PathBuf::from(ndk),
+        None => std::env::var_os("ANDROID_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Android/Sdk")))
+            .ok_or("no ANDROID_HOME or HOME to find the Android SDK in")?
+            .join("ndk")
+            .join(&ndk_version),
+    };
+    let host = if cfg!(target_os = "macos") { "darwin-x86_64" } else { "linux-x86_64" };
+    let bin = ndk.join("toolchains/llvm/prebuilt").join(host).join("bin");
+    for target in ["aarch64-linux-android", "x86_64-linux-android"] {
+        let clang = bin.join(format!("{target}{min_sdk}-clang"));
+        if !clang.is_file() {
+            return Err(format!("android: {} is missing; run scripts/android/setup-sdk.sh", clang.display()));
+        }
+        let mut c = cargo();
+        c.args([
+            "clippy",
+            "--locked",
+            "-p",
+            "solidcraft-android",
+            "--features",
+            "control",
+            "--target",
+            target,
+            "--profile",
+            "ci",
+            "--",
+            "-D",
+            "warnings",
+            // Android has no native thread-locals: std's `thread_local!` expands to its key-based
+            // form there, where this lint fires on initializers that are `const` already.
+            "-A",
+            "clippy::missing_const_for_thread_local",
+        ]);
+        c.env(format!("CC_{}", target.replace('-', "_")), &clang);
+        c.env(format!("AR_{}", target.replace('-', "_")), bin.join("llvm-ar"));
+        c.env(format!("CARGO_TARGET_{}_LINKER", target.to_uppercase().replace('-', "_")), &clang);
+        run(c, &format!("cargo clippy -p solidcraft-android --target {target}"))?;
+    }
+    println!("android: solidcraft-android and its graph pass clippy for aarch64-linux-android and x86_64-linux-android");
     Ok(())
 }
 

@@ -640,6 +640,29 @@ impl TessGpu {
     }
 }
 
+/// A host's test of a device's GPU evaluation, run before the device evaluates bodies
+/// ([`set_tessellation_check`]).
+pub type TessellationCheck = fn(&TessGpu) -> bool;
+
+static TESSELLATION_CHECK: std::sync::OnceLock<TessellationCheck> = std::sync::OnceLock::new();
+
+/// Have each view's GPU tessellation pass `check` before it evaluates bodies: one that fails
+/// leaves them to the CPU mesh. Set once, before the first view; a second call changes nothing.
+/// A driver can compile the shader and then evaluate curved faces wrongly (#17952), and only the
+/// host can say what the right points are: the kernel's.
+pub fn set_tessellation_check(check: TessellationCheck) {
+    let _ = TESSELLATION_CHECK.set(check);
+}
+
+/// Whether `t` passes the host's check, if it set one.
+pub(crate) fn passes_check(check: Option<TessellationCheck>, t: &TessGpu) -> bool {
+    check.is_none_or(|check| check(t))
+}
+
+pub(crate) fn tessellation_check() -> Option<TessellationCheck> {
+    TESSELLATION_CHECK.get().copied()
+}
+
 /// Words per vertex: u, v (f32 bits), surface, flags, then a vec4 position.
 pub const VERTEX_WORDS: usize = 8;
 /// Words per surface header (matches `Surface` in the shader).

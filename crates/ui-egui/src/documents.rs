@@ -3437,17 +3437,21 @@ fn quit_step(app: &mut SolveApp) {
             }
             app.docs.quitting = None;
             app.quit_requested = true;
-            for i in 0..app.docs.count() {
-                remember_views(app, i);
-            }
-            // The next launch reopens the designs saved to a file (#5542).
-            let sessions: Vec<&solidcraft_engine::Session> = match app.docs.slots.is_empty() {
-                true => vec![&app.session],
-                false => app.docs.slots.iter().map(|s| s.as_ref().map_or(&app.session, |d| &d.session)).collect(),
-            };
-            app.preferences.open_designs = sessions.into_iter().filter_map(|s| s.path.clone()).collect();
+            remember_open_designs(app);
         }
     }
+}
+
+/// Keep the views of every open design and, for the next launch to reopen, the designs saved to a
+/// file (#5542): what quitting keeps, and what the Android app keeps each time it goes into the
+/// background, where Android may end it without a quit.
+pub fn remember_open_designs(app: &mut SolveApp) {
+    remember_all_views(app);
+    let sessions: Vec<&solidcraft_engine::Session> = match app.docs.slots.is_empty() {
+        true => vec![&app.session],
+        false => app.docs.slots.iter().map(|s| s.as_ref().map_or(&app.session, |d| &d.session)).collect(),
+    };
+    app.preferences.open_designs = sessions.into_iter().filter_map(|s| s.path.clone()).collect();
 }
 
 /// Is any open design unsaved (the web page asks before it is left)?

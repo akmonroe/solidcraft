@@ -145,6 +145,55 @@ impl<T> EventLoopBuilderExtAndroid for EventLoopBuilder<T> {
     }
 }
 
+/// SolidCraft: the kind of tool behind a pointer, as Android's `MotionEvent.getToolType` names
+/// it. winit's events say nothing of it: a finger and a pen both arrive as a
+/// [`WindowEvent::Touch`](crate::event::WindowEvent::Touch).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum PointerTool {
+    #[default]
+    Unknown,
+    Finger,
+    Stylus,
+    Eraser,
+    Mouse,
+    Palm,
+}
+
+/// SolidCraft: what Android reported about a pointer that winit's events leave out.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PointerReading {
+    pub tool: PointerTool,
+    /// A pen's tilt (`AXIS_TILT`): radians away from upright, `None` for other tools or when the
+    /// device reports nothing usable.
+    pub tilt: Option<f32>,
+    /// A pen's orientation (`AXIS_ORIENTATION`), radians clockwise from up; `None` as for `tilt`.
+    pub orientation: Option<f32>,
+    /// `MotionEvent.getButtonState` of the event: mouse and pen barrel buttons held.
+    pub buttons: u32,
+}
+
+/// SolidCraft: the latest reading of the touch `id` (a [`Touch`](crate::event::Touch)'s id). It
+/// is updated just before that touch's event is delivered, so a handler asking about the event it
+/// is handling gets that event's reading.
+pub fn touch_reading(id: u64) -> Option<PointerReading> {
+    #[cfg(android_platform)]
+    return crate::platform_impl::touch_reading(id);
+    #[cfg(not(android_platform))]
+    {
+        let _ = id;
+        None
+    }
+}
+
+/// SolidCraft: the reading of the tool behind the cursor (a mouse, or a pen hovering): what the
+/// latest `CursorMoved`, `CursorLeft`, `MouseInput` or `MouseWheel` came from.
+pub fn cursor_reading() -> Option<PointerReading> {
+    #[cfg(android_platform)]
+    return crate::platform_impl::cursor_reading();
+    #[cfg(not(android_platform))]
+    None
+}
+
 /// Re-export of the `android_activity` API
 ///
 /// Winit re-exports the `android_activity` API for convenience so that most

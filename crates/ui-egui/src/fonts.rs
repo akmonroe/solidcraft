@@ -500,6 +500,11 @@ fn find_system_cjk_font() -> Option<Vec<u8>> {
         }
     }
 
+    #[cfg(target_os = "android")]
+    if let Some(bytes) = scan_dir_for_font(std::path::Path::new("/system/fonts"), 1, is_cjk_font_name) {
+        return Some(bytes);
+    }
+
     None
 }
 
@@ -673,6 +678,9 @@ fn draws_simplified_chinese(bytes: &[u8]) -> bool {
 /// on every desktop system (#3376, #12670: covers distro layouts like openSUSE, Flatpak, and per-user installs).
 #[cfg(not(target_arch = "wasm32"))]
 fn system_font_dirs() -> Vec<std::path::PathBuf> {
+    #[cfg(target_os = "android")]
+    return vec![std::path::PathBuf::from("/system/fonts")];
+    #[cfg(not(target_os = "android"))]
     let mut dirs = Vec::new();
     #[cfg(target_os = "windows")]
     {
@@ -703,6 +711,7 @@ fn system_font_dirs() -> Vec<std::path::PathBuf> {
             dirs.push(std::path::PathBuf::from(home).join(".fonts"));
         }
     }
+    #[cfg(not(target_os = "android"))]
     dirs
 }
 

@@ -251,6 +251,16 @@ fn a_regular_boundary_normal_survives_large_inward_spacing() {
     }
 }
 
+/// A host's check (`set_tessellation_check`) decides whether a device's tessellation evaluates
+/// bodies; without one, every device that compiles the shader does.
+#[test]
+fn a_tessellation_that_fails_the_hosts_check_is_not_used() {
+    let Some(gpu) = gpu() else { return };
+    assert!(crate::passes_check(None, &gpu));
+    assert!(crate::passes_check(Some(|_| true), &gpu));
+    assert!(!crate::passes_check(Some(|_| false), &gpu));
+}
+
 #[test]
 fn plan_validation_matches_the_packing_refusals() {
     let plan = Plan { surfaces: vec![Surface::xy()], faces: vec![FacePlan { face: 7, surface: Some(0), ..Default::default() }] };

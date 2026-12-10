@@ -5212,6 +5212,10 @@ pub fn tessellation(adapter: &wgpu::Adapter, device: &wgpu::Device, queue: &wgpu
         return None;
     }
     match crate::TessGpu::with_shader(info.name.clone(), device.clone(), queue.clone(), shader) {
+        Ok(t) if !crate::passes_check(crate::tessellation_check(), &t) => {
+            log::warn!("bodies are built on the CPU on {} ({:?}): its evaluation failed the app's check", info.name, info.backend);
+            None
+        }
         Ok(t) => Some(t),
         Err(e) => {
             log::warn!("bodies are built on the CPU on {} ({:?}): {e}", info.name, info.backend);

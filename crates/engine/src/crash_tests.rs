@@ -293,6 +293,24 @@ fn child() {
         "abort" => {
             let _ = s.execute("diagnostics.crash_test", &json!({"mode": "abort"}));
         }
+        // Into the background and kept there (an autosave rebases the journal), then ended
+        // without notice, as Android ends apps to free memory; or back first; or caught by a
+        // native crash handler while away.
+        "background" | "back" | "background_native" => {
+            background(true);
+            rebased(&s, Some(Path::new("/r/1.sc")), true);
+            s.execute("solid.sphere", &json!({"diameter": 8})).unwrap();
+            assert!(read_live_journal(STATE.get().unwrap()).background, "the rebase keeps the background line");
+            if mode == "back" {
+                background(false);
+            }
+            if mode == "background_native" {
+                let (info, _) = native_paths().unwrap();
+                fs::write(info, r#"{"code":"SIGSEGV","name":"segmentation fault","module":"/vendor/lib64/hw/vulkan.test.so","offset":"0x10"}"#)
+                    .unwrap();
+            }
+            std::process::abort();
+        }
         // Back to the root between two components: only the session's active component changes.
         "components" => {
             s.execute("component.create", &json!({"name": "Tray"})).unwrap();
@@ -586,6 +604,26 @@ fn a_journal_left_behind_by_a_second_install_is_not_reported_as_an_unclean_exit(
     let reports = list(&d);
     assert!(reports.is_empty(), "{reports:?}");
     let _ = fs::remove_dir_all(&d);
+}
+
+/// A run that ends in the background with nothing a native crash handler caught (Android ends
+/// apps there to free memory) is no unclean exit, though it was kept there; one that came back
+/// first, or that a native handler caught, still is.
+#[test]
+fn a_run_that_ends_in_the_background_is_not_reported_as_an_unclean_exit() {
+    let d = fresh_dir("background");
+    assert!(!run_child(&d, "background").1, "the child aborted");
+    let (out, ok) = run_child(&d, "none");
+    assert!(ok && out.contains("FRESH []"), "{out}");
+    assert!(list(&d).is_empty(), "{:?}", list(&d));
+    let _ = fs::remove_dir_all(&d);
+    for mode in ["back", "background_native"] {
+        let d = fresh_dir(mode);
+        assert!(!run_child(&d, mode).1, "the child aborted");
+        assert!(run_child(&d, "none").1);
+        assert_eq!(only_report(&d).0.kind, "unclean_exit", "{mode}");
+        let _ = fs::remove_dir_all(&d);
+    }
 }
 
 /// An idle session of another version that ended without a clean exit was most likely closed by
