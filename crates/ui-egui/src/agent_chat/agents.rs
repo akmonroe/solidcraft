@@ -165,6 +165,9 @@ pub struct AgentConfig {
     pub command: String,
     /// API: the endpoint (`…/v1`) and model.
     pub base_url: String,
+    /// API: another endpoint URL tried when the primary one cannot be reached (empty: none).
+    #[serde(default)]
+    pub alternate_base_url: String,
     pub model: String,
     /// Added with the Ollama preset (even if its display name changes).
     pub ollama: bool,
@@ -190,6 +193,7 @@ impl Default for AgentConfig {
             kind: Kind::default(),
             command: String::new(),
             base_url: String::new(),
+            alternate_base_url: String::new(),
             model: String::new(),
             ollama: false,
             key: false,
@@ -242,6 +246,7 @@ pub struct Entry {
     /// Found installed (not added by the user).
     pub found: bool,
     pub base_url: String,
+    pub alternate_base_url: String,
     pub model: String,
     pub key: bool,
     pub allow_insecure_http: bool,
@@ -268,6 +273,7 @@ impl Entry {
             login: "",
             found: false,
             base_url: c.base_url.clone(),
+            alternate_base_url: c.alternate_base_url.clone(),
             model: c.model.clone(),
             key: c.key,
             allow_insecure_http: c.kind == Kind::Api && c.allow_insecure_http,
@@ -329,6 +335,7 @@ pub(super) fn entries_with(
             login: f.login.id(),
             found: true,
             base_url: String::new(),
+            alternate_base_url: String::new(),
             model: String::new(),
             key: false,
             allow_insecure_http: false,
@@ -666,6 +673,13 @@ mod tests {
             assert_eq!(normalize_url(preset.base_url).as_deref(), Ok(preset.base_url), "{}", preset.name);
             assert!(key_safe_for(preset.base_url), "{}", preset.name);
         }
+    }
+
+    #[test]
+    fn alternate_base_url_defaults_empty() {
+        assert!(AgentConfig::default().alternate_base_url.is_empty());
+        let old: AgentConfig = serde_json::from_str(r#"{"id":"api-1","kind":"api","base_url":"http://localhost:11434/v1","model":"m"}"#).unwrap();
+        assert!(old.alternate_base_url.is_empty());
     }
 
     #[test]

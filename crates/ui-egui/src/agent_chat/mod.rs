@@ -1732,6 +1732,12 @@ pub(crate) fn connect_on(
     };
     let http = services.agent_http.clone();
     let http_stream = services.agent_http_stream.clone();
+    let api_agent = entry.kind.is_api();
+    if api_agent && chat.tools_rx.is_none() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        chat.tools_tx = Some(tx);
+        chat.tools_rx = Some(rx);
+    }
     if chat.tools_port.is_none()
         && let Some(start) = starter
     {
@@ -1743,10 +1749,13 @@ pub(crate) fn connect_on(
         }
     }
     let cli = find_cli();
-    if chat.tools_port.is_none() {
-        chat.notice(tr!("ui.agent_chat_no_control"), true);
-    } else if cli.is_none() {
-        chat.notice(tr!("ui.agent_chat_no_cli"), true);
+    let in_process_tools = api_agent && chat.tools_tx.is_some();
+    if !in_process_tools {
+        if chat.tools_port.is_none() {
+            chat.notice(tr!("ui.agent_chat_no_control"), true);
+        } else if cli.is_none() {
+            chat.notice(tr!("ui.agent_chat_no_cli"), true);
+        }
     }
     // Found, but it failed when asked its version (#9034): say why and how to reinstall it before
     // the system's own message arrives. It is still started, in case it only lacks `--version`.
@@ -1755,7 +1764,7 @@ pub(crate) fn connect_on(
     }
     let allow_paths = configured_allow_paths(&preferences.agent_allowed_paths);
     let bridge = cli.zip(chat.tools_port).map(|(cli, port)| acp::McpBridge { cli, port, allow_paths });
-    chat.tools_available = Some(bridge.is_some());
+    chat.tools_available = Some(bridge.is_some() || in_process_tools);
     chat.tools_bridged = bridge.is_some();
     let wake = ctx.clone();
     let cwd = working_dir();
@@ -1774,6 +1783,7 @@ pub(crate) fn connect_on(
                         name: entry.name.clone(),
                         protocol,
                         base_url: entry.base_url.clone(),
+                        alternate_base_url: entry.alternate_base_url.clone(),
                         model: entry.model.clone(),
                         key,
                         allow_insecure_http: entry.allow_insecure_http,
@@ -1782,6 +1792,7 @@ pub(crate) fn connect_on(
                         request_timeout_s: entry.request_timeout_s,
                         reasoning_effort: entry.reasoning_effort.clone(),
                         openai_responses: entry.openai_responses,
+                        fallback_enabled: preferences.agent_fallback_profile,
                     },
                     start,
                 )
@@ -1946,6 +1957,7 @@ fn start_model_probe(entry: &agents::Entry, services: &crate::Services, ctx: &eg
                     name: entry.name.clone(),
                     protocol,
                     base_url: entry.base_url.clone(),
+                    alternate_base_url: entry.alternate_base_url.clone(),
                     model: entry.model.clone(),
                     key,
                     allow_insecure_http: entry.allow_insecure_http,
@@ -1954,6 +1966,7 @@ fn start_model_probe(entry: &agents::Entry, services: &crate::Services, ctx: &eg
                     request_timeout_s: entry.request_timeout_s,
                     reasoning_effort: entry.reasoning_effort.clone(),
                     openai_responses: entry.openai_responses,
+                    fallback_enabled: true,
                 },
                 start,
             )

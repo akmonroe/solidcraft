@@ -12,6 +12,9 @@ macro_rules! assistant_preferences {
             /// linked designs from (`--allow-path`, #20326). Empty by default: only the open
             /// design's folder, the recovery folder and the server's scratch folder are in reach.
             agent_allowed_paths: Vec<String> = Vec::new(), PAGE_ASSISTANT;
+            /// After a geometry-changing tool succeeds, attach a view picture on the next model
+            /// round (in-process API tool loop; not wired yet).
+            agent_auto_attach_view: bool = false, PAGE_ASSISTANT;
             agent_chat_open_at_start: bool = false, PAGE_ASSISTANT;
             /// Whether the chat is in its own window instead of the side panel, and that window's place
             /// and size as the system last reported them (`[x, y, width, height]`, points; `x` can be
@@ -26,6 +29,8 @@ macro_rules! assistant_preferences {
             /// conversation starts with), and open the panel (#7009). Off by default: an agent starts
             /// only when a message is sent or Connect is pressed, and the panel opens when asked for.
             agent_connect_at_start: bool = false, PAGE_ASSISTANT;
+            /// When an API agent cannot reach its primary URL, try `AgentConfig::alternate_base_url`.
+            agent_fallback_profile: bool = true, PAGE_ASSISTANT;
             /// Let AI agents connect: the localhost control channel (MCP) listens on
             /// `agent_control_port`, unless `--control`/`SOLIDCRAFT_CONTROL_PORT` name one for the run.
             /// Turning it on or off, or changing the port, takes effect at once ([`crate::control_switch`]).

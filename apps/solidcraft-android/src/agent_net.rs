@@ -93,27 +93,12 @@ pub fn agent_http(r: &HttpRequest) -> Result<(u16, Vec<u8>), String> {
 }
 
 pub fn agent_http_stream(r: &HttpRequest, on_line: &mut dyn FnMut(&str) -> bool) -> Result<HttpStreamResponse, String> {
-    use std::io::BufRead;
     let mut response = agent_http_response(r)?;
     let status = response.status().as_u16();
     let content_type = response.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
     if status == 200 && content_type.to_ascii_lowercase().contains("text/event-stream") {
         let reader = response.body_mut().with_config().limit(64 << 20).reader();
-        let mut lines = std::io::BufReader::new(reader);
-        let mut line = String::new();
-        loop {
-            line.clear();
-            match lines.read_line(&mut line) {
-                Ok(0) => break,
-                Ok(_) => {
-                    let trimmed = line.trim_end_matches(['\r', '\n']);
-                    if !on_line(trimmed) {
-                        break;
-                    }
-                }
-                Err(e) => return Err(e.to_string()),
-            }
-        }
+        solidcraft_ui_egui::agent_chat::backend::read_sse_lines(reader, on_line)?;
         Ok(HttpStreamResponse { status, content_type, streamed: true, body: Vec::new() })
     } else {
         let body = response.body_mut().with_config().limit(16 << 20).read_to_vec().map_err(|e| e.to_string())?;
