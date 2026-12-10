@@ -524,6 +524,7 @@ impl Shell {
         if let Some(prefs) = &stored {
             solve.load_prefs(prefs);
         }
+        crate::agent_net::seed_default_agents(&mut solve);
         let graphics_settings = graphics::settings(&settings);
         solve.preferences.graphics_backend = graphics::chosen(&graphics_settings).to_string();
         solve.share_plugin_grants();
@@ -822,10 +823,14 @@ impl Shell {
 /// The host services: the system's document pickers ([`Documents`]) and the graphics settings.
 fn services(docs: &Rc<RefCell<Documents>>, settings: &Path) -> Services {
     let (open, save) = (docs.clone(), docs.clone());
+    let secrets = std::sync::Arc::new(crate::agent_net::FileSecrets::new(settings.join("agent-keys.json")));
     Services {
         pick_open: Some(Box::new(move |filters: &[OpenFilter]| open.borrow_mut().pick_open(filters))),
         pick_save: Some(Box::new(move |name: &str, exts: &[&str]| save.borrow_mut().pick_save(name, exts))),
         graphics_path: Some(settings.join("graphics.json").to_string_lossy().into_owned()),
+        agent_http: Some(std::sync::Arc::new(crate::agent_net::agent_http)),
+        agent_http_stream: Some(std::sync::Arc::new(crate::agent_net::agent_http_stream)),
+        secrets: Some(secrets),
         ..Default::default()
     }
 }

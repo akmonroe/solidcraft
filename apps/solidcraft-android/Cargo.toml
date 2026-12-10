@@ -77,3 +77,6 @@ winit = { version = "0.30", default-features = false, features = ["android-nativ
 jni = "0.22"
 # `__android_log_write` for logcat (src/logcat.rs). Already in the tree through android-activity.
 ndk-sys = "0.6"
+# Agent chat API agents (docs/agent-chat.md): HTTPS via rustls and plain HTTP where allowed in the manifest.
+ureq = { version = "3.4", default-features = false, features = ["rustls-no-provider", "platform-verifier"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }

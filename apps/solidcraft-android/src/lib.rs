@@ -44,6 +44,8 @@ mod logcat;
 #[cfg(target_os = "android")]
 mod pointers;
 #[cfg(target_os = "android")]
+mod agent_net;
+#[cfg(target_os = "android")]
 mod shell;
 
 /// The entry point android-activity calls on its `android_main` thread once the Activity is
