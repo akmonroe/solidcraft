@@ -944,6 +944,8 @@ pub struct ApiConfig {
     pub openai_responses: bool,
     /// Whether to try [`alternate_base_url`] after a connect-style failure.
     pub fallback_enabled: bool,
+    /// After a successful geometry-changing in-process tool, capture the view for the model.
+    pub auto_attach_view: bool,
 }
 
 impl ApiConfig {
@@ -962,6 +964,7 @@ impl ApiConfig {
             reasoning_effort: String::new(),
             openai_responses: false,
             fallback_enabled: true,
+            auto_attach_view: false,
         }
     }
 }
@@ -1506,6 +1509,21 @@ impl Worker {
                         Ok(r) => extract_tool_output(&r),
                         Err(e) => ToolOutput::plain(e, true),
                     }
+                };
+                let output = if !output.failed
+                    && self.cfg.auto_attach_view
+                    && self.in_process_tools()
+                    && matches!(c.name.as_str(), "call_command" | "batch")
+                {
+                    // Geometry changed: hand the model a picture of the result (setting off by default).
+                    let shot = self.capture_view_tool(json!({"view": "current"}));
+                    if shot.failed {
+                        output
+                    } else {
+                        merge_tool_outputs(output, shot)
+                    }
+                } else {
+                    output
                 };
                 let shown = output.display_text();
                 self.emit(Event::Tool {
@@ -3409,6 +3427,20 @@ impl ToolOutput {
     }
 }
 
+/// Keep the tool's text and append a view capture's images (auto-attach after geometry).
+fn merge_tool_outputs(mut primary: ToolOutput, shot: ToolOutput) -> ToolOutput {
+    if !shot.text.is_empty() {
+        if primary.text.is_empty() {
+            primary.text = shot.text;
+        } else {
+            primary.text = format!("{}\n{}", primary.text, shot.text);
+        }
+    }
+    primary.images.extend(shot.images);
+    primary.failed |= shot.failed;
+    primary
+}
+
 fn base64_digit(b: u8) -> Option<u8> {
     match b {
         b'A'..=b'Z' => Some(b - b'A'),
@@ -3884,6 +3916,7 @@ mod tests {
             base_url: "http://localhost:1/v1".into(),
             alternate_base_url: String::new(),
             fallback_enabled: true,
+            auto_attach_view: false,
             model: "m".into(),
             allow_insecure_http: false,
             key: None,
@@ -3940,6 +3973,7 @@ mod tests {
             base_url: "http://localhost:1/v1".into(),
             alternate_base_url: String::new(),
             fallback_enabled: true,
+            auto_attach_view: false,
             model: "m".into(),
             allow_insecure_http: false,
             key: None,
@@ -4007,6 +4041,7 @@ mod tests {
             base_url: "http://localhost:1/v1".into(),
             alternate_base_url: String::new(),
             fallback_enabled: true,
+            auto_attach_view: false,
             model: "m".into(),
             allow_insecure_http: false,
             key: None,
@@ -4086,6 +4121,7 @@ mod tests {
             base_url: "http://localhost:1/v1".into(),
             alternate_base_url: String::new(),
             fallback_enabled: true,
+            auto_attach_view: false,
             model: "m".into(),
             allow_insecure_http: false,
             key: None,
@@ -4142,6 +4178,7 @@ mod tests {
             base_url: "http://localhost:1/v1".into(),
             alternate_base_url: String::new(),
             fallback_enabled: true,
+            auto_attach_view: false,
             model: "local".into(),
             allow_insecure_http: false,
             key: None,
@@ -4198,6 +4235,7 @@ mod tests {
                 base_url: base_url.into(),
                 alternate_base_url: String::new(),
                 fallback_enabled: true,
+            auto_attach_view: false,
                 model: "model".into(),
                 key: None,
                 allow_insecure_http: false,
@@ -4385,6 +4423,7 @@ mod tests {
             base_url: "https://api.openai.com/v1".into(),
             alternate_base_url: String::new(),
             fallback_enabled: true,
+            auto_attach_view: false,
             model: "muse-spark-1.3-contributor".into(),
             allow_insecure_http: false,
             key: None,
@@ -4709,6 +4748,7 @@ mod tests {
             base_url: "http://localhost:1/v1".into(),
             alternate_base_url: String::new(),
             fallback_enabled: true,
+            auto_attach_view: false,
             model: "m".into(),
             allow_insecure_http: false,
             key: None,
@@ -4767,6 +4807,7 @@ mod tests {
             base_url: "http://localhost:1/v1".into(),
             alternate_base_url: String::new(),
             fallback_enabled: true,
+            auto_attach_view: false,
             model: "local".into(),
             allow_insecure_http: false,
             key: None,
@@ -4915,6 +4956,7 @@ mod tests {
             base_url: "http://localhost:1/v1".into(),
             alternate_base_url: String::new(),
             fallback_enabled: true,
+            auto_attach_view: false,
             model: "m".into(),
             allow_insecure_http: false,
             key: None,
@@ -5001,6 +5043,7 @@ mod tests {
             base_url: "http://localhost:1/v1".into(),
             alternate_base_url: String::new(),
             fallback_enabled: true,
+            auto_attach_view: false,
             model: "m".into(),
             allow_insecure_http: false,
             key: Some("sk-secret".into()),
@@ -5320,6 +5363,7 @@ mod tests {
             base_url: "http://localhost:1".into(),
             alternate_base_url: String::new(),
             fallback_enabled: true,
+            auto_attach_view: false,
             model: "m".into(),
             allow_insecure_http: false,
             key: Some("sk-secret".into()),
@@ -5375,6 +5419,7 @@ mod tests {
             base_url: "http://localhost:1".into(),
             alternate_base_url: String::new(),
             fallback_enabled: true,
+            auto_attach_view: false,
             model: "m".into(),
             allow_insecure_http: false,
             key: Some("sk-secret".into()),
@@ -5431,6 +5476,7 @@ mod tests {
             base_url: "http://localhost:1".into(),
             alternate_base_url: String::new(),
             fallback_enabled: true,
+            auto_attach_view: false,
             model: "m".into(),
             allow_insecure_http: false,
             key: Some("sk-secret".into()),
@@ -5499,6 +5545,7 @@ mod tests {
             base_url: "http://localhost:1".into(),
             alternate_base_url: String::new(),
             fallback_enabled: true,
+            auto_attach_view: false,
             model: "m".into(),
             allow_insecure_http: false,
             key: Some("sk-secret".into()),
@@ -5773,6 +5820,7 @@ mod tests {
             base_url: "http://localhost:1/v1".into(),
             alternate_base_url: String::new(),
             fallback_enabled: true,
+            auto_attach_view: false,
             model: "m".into(),
             allow_insecure_http: false,
             key: None,
@@ -5834,6 +5882,7 @@ mod tests {
             base_url: "http://localhost:1/v1".into(),
             alternate_base_url: String::new(),
             fallback_enabled: true,
+            auto_attach_view: false,
             model: "m".into(),
             allow_insecure_http: false,
             key: None,
@@ -6158,6 +6207,7 @@ mod tests {
                 base_url: base_url.into(),
                 alternate_base_url: String::new(),
                 fallback_enabled: true,
+            auto_attach_view: false,
                 model: model.into(),
                 allow_insecure_http: false,
                 key: Some("sk-k".into()),
@@ -6214,6 +6264,7 @@ mod tests {
             base_url: "https://openrouter.ai/api/v1".into(),
             alternate_base_url: String::new(),
             fallback_enabled: true,
+            auto_attach_view: false,
             model: "anthropic/claude-haiku-5.5".into(),
             allow_insecure_http: false,
             key: Some("sk-k".into()),
@@ -6281,6 +6332,7 @@ mod tests {
             base_url: "https://api.anthropic.com/v1".into(),
             alternate_base_url: String::new(),
             fallback_enabled: true,
+            auto_attach_view: false,
             model: "claude-sonnet-4-6".into(),
             allow_insecure_http: false,
             key: Some("sk-k".into()),

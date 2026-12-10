@@ -1,0 +1,10 @@
+{
+  "en": {
+    "ui.agent_auto_attach_view": "Attach a view after geometry tools",
+    "ui.agent_auto_attach_view_note": "When on, a successful call_command or batch from the in-app assistant also sends a picture of the design to the model. Off by default.",
+    "ui.agent_fallback_profile": "Try the alternate URL on connect errors",
+    "ui.agent_fallback_profile_note": "When an API agent cannot reach its base URL, try the alternate URL configured on that agent (on by default).",
+    "ui.ai_alternate_url": "Alternate URL",
+    "ui.ai_alternate_url_hint": "Tried when the base URL cannot be reached"
+  }
+}

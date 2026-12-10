@@ -1793,6 +1793,7 @@ pub(crate) fn connect_on(
                         reasoning_effort: entry.reasoning_effort.clone(),
                         openai_responses: entry.openai_responses,
                         fallback_enabled: preferences.agent_fallback_profile,
+                        auto_attach_view: preferences.agent_auto_attach_view,
                     },
                     start,
                 )
@@ -1967,6 +1968,7 @@ fn start_model_probe(entry: &agents::Entry, services: &crate::Services, ctx: &eg
                     reasoning_effort: entry.reasoning_effort.clone(),
                     openai_responses: entry.openai_responses,
                     fallback_enabled: true,
+                    auto_attach_view: false,
                 },
                 start,
             )

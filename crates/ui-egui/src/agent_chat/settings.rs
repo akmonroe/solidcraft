@@ -27,6 +27,8 @@ pub struct AddState {
     pub preset: usize,
     pub protocol: Protocol,
     pub base_url: String,
+    /// Tried when the base URL cannot be reached (OpenAI-compatible endpoints).
+    pub alternate_base_url: String,
     pub model: String,
     pub key: String,
     /// Seconds one model request may take.
@@ -408,6 +410,7 @@ pub fn open_edit(app: &mut SolveApp, id: &str) -> bool {
         s.protocol = protocol;
         s.preset = preset.unwrap_or(presets.len());
         s.base_url = c.base_url.clone();
+        s.alternate_base_url = c.alternate_base_url.clone();
         s.model = c.model.clone();
         s.saved_key = c.key;
         s.insecure_http_url = c.allow_insecure_http.then(|| c.base_url.clone());
@@ -797,6 +800,16 @@ fn panel_section(app: &mut SolveApp, ui: &mut egui::Ui) {
                 let response = ui_kit::checkbox(ui, tr!("ui.agent_thinking_folded"), &mut app.preferences.agent_thinking_folded)
                     .backing_on_hover_text(tr!("ui.agent_thinking_folded_note"));
                 solidcraft_ui_registry::publish_handle("prefs:agent_thinking_folded", response.rect.center());
+            });
+            ui_kit::row(ui, "", |ui| {
+                let response = ui_kit::checkbox(ui, tr!("ui.agent_fallback_profile"), &mut app.preferences.agent_fallback_profile)
+                    .backing_on_hover_text(tr!("ui.agent_fallback_profile_note"));
+                solidcraft_ui_registry::publish_handle("prefs:agent_fallback_profile", response.rect.center());
+            });
+            ui_kit::row(ui, "", |ui| {
+                let response = ui_kit::checkbox(ui, tr!("ui.agent_auto_attach_view"), &mut app.preferences.agent_auto_attach_view)
+                    .backing_on_hover_text(tr!("ui.agent_auto_attach_view_note"));
+                solidcraft_ui_registry::publish_handle("prefs:agent_auto_attach_view", response.rect.center());
             });
             let locked = app.policy.locks("agent_chat_turn_limit");
             ui_kit::row(ui, tr!("ui.agent_chat_turn_limit"), |ui| {
@@ -1714,6 +1727,18 @@ pub fn dialog(app: &mut SolveApp, ctx: &egui::Context) {
                             s.test = None;
                         }
                     });
+                    if s.protocol == Protocol::OpenAi {
+                        ui_kit::row(ui, tr!("ui.ai_alternate_url"), |ui| {
+                            let r = ui_kit::cell_editor(
+                                ui,
+                                egui::Id::unique("sc_ai_add_alt_url"),
+                                &mut s.alternate_base_url,
+                                tr!("ui.ai_alternate_url_hint"),
+                                false,
+                            );
+                            solidcraft_ui_registry::publish_target("ai_add:alternate_url", r.rect);
+                        });
+                    }
                     ui_kit::row(ui, tr!("ui.ai_model"), |ui| {
                         let (models, note) = listed_for(&app.agent_chat.settings.endpoint_models, s.listing.as_ref());
                         let rows = super::model_rows(models);
@@ -1811,7 +1836,7 @@ pub fn dialog(app: &mut SolveApp, ctx: &egui::Context) {
                 login: "",
                 found: false,
                 base_url: url.clone().unwrap_or_default(),
-                alternate_base_url: String::new(),
+                alternate_base_url: s.alternate_base_url.trim().to_string(),
                 model: s.model.trim().to_string(),
                 key: false,
                 allow_insecure_http: s.allow_insecure_http(),
@@ -1882,6 +1907,10 @@ fn add_agent(app: &mut SolveApp) -> Result<(), String> {
             c.kind = s.protocol.kind();
             c.ollama = s.protocol == Protocol::OpenAi && s.preset == 0;
             c.base_url = agents::normalize_url(&s.base_url)?;
+            c.alternate_base_url = match s.alternate_base_url.trim() {
+                "" => String::new(),
+                raw => agents::normalize_url(raw)?,
+            };
             c.allow_insecure_http = s.allow_insecure_http();
             c.model = s.model.trim().to_string();
             c.request_timeout_s = s.request_timeout_s.clamp(agents::MIN_REQUEST_TIMEOUT_S, agents::MAX_REQUEST_TIMEOUT_S);
