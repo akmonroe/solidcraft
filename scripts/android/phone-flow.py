@@ -222,14 +222,18 @@ def phone_pass(flow, side):
 
     print("A sketch on XY, picked in the Browser drawer")
     tap_until(flow, "phone:tool:sketch.create", lambda i: i.get("dialog") is not None)
+    flow.check("New Sketch asks for a plane", flow.inspect().get("dialog") is not None, flow.inspect().get("dialog"))
     flow.shot("plane-sheet")
     tap_until(flow, "phone:browser", drawer_is("browser"))
     flow.check("the Browser drawer opens", drawer(flow) == "browser", drawer(flow))
+    # The Create Sketch sheet must still be waiting: a plane pick in the Browser starts that sketch.
+    flow.check("Create Sketch still waits while the Browser is open", flow.inspect().get("dialog") is not None, flow.inspect().get("dialog"))
     if "row:XY" not in flow.control.handles():
         tap_until(flow, "fold:Origin", lambda i: "row:XY" in flow.control.handles())
     flow.shot("browser-drawer")
-    tap_until(flow, "row:XY", lambda i: (i.get("ui") or {}).get("tab") == "SKETCH")
-    sketch = flow.run("sketch.inspect")
+    if not tap_until(flow, "row:XY", lambda i: (i.get("ui") or {}).get("tab") == "SKETCH", tries=6, seconds=30):
+        flow.check("a plane picked in the Browser starts the sketch", False, flow.document().get("sketches"))
+    sketch = flow.run("sketch.inspect") if (flow.inspect().get("ui") or {}).get("tab") == "SKETCH" else {}
     flow.check("the sketch is on XY", sketch.get("plane", {}).get("y_dir") == [0.0, 1.0, 0.0], sketch.get("plane"))
     flow.check("the sketch starting closed the drawer", until(flow, drawer_is(None), 10), drawer(flow))
     flow.shot("sketch-on-xy")
