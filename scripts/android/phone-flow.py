@@ -479,7 +479,9 @@ def main():
     # Root first: adbd restarts for it, which would drop the control channel's forward later.
     adb("root", check=False, capture=True)
     adb("wait-for-device", check=False)
-    flow = Flow(OUT, Recorder(OUT, size="540x1170", bit_rate=1500000))
+    # Native display size: a fixed 540x1170 (or 1170x540) is not an AVC size on many emulator
+    # images, so screenrecord fails with "unable to configure video/avc codec".
+    flow = Flow(OUT, Recorder(OUT, bit_rate=1500000))
     sh("settings", "put", "system", "accelerometer_rotation", "0")
     sh("logcat", "-c")
     if args.cutout:
@@ -487,7 +489,7 @@ def main():
     for side in [p for p in passes if p != "tablet"]:
         rotate(side == "landscape")
         if not args.no_video:
-            flow.recorder.size = "1170x540" if side == "landscape" else "540x1170"
+            flow.recorder.size = None
             flow.recorder.start()
         try:
             phone_pass(flow, side)
