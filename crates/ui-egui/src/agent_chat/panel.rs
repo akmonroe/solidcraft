@@ -183,8 +183,15 @@ pub fn run(app: &mut SolveApp, ctx: &egui::Context, action: PanelAction) {
             }
         }
         PanelAction::AnswerPermission(n, option) => answer_permission(app, n, option.as_deref()),
-        PanelAction::Approve(id, allow) => approve(app, id, allow),
-        PanelAction::ApproveAlways(id) => approve_always(app, id),
+        PanelAction::Approve(id, allow) => {
+            approve(app, id, allow);
+            // Run the approved request this frame so capture_view gets its PNG in the same turn.
+            app.drain_control_now(ctx);
+        }
+        PanelAction::ApproveAlways(id) => {
+            approve_always(app, id);
+            app.drain_control_now(ctx);
+        }
         PanelAction::SetPermission { agent: Some(id), mode } => {
             app.preferences.agent_permissions.insert(id, mode);
         }

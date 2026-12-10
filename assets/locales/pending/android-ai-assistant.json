@@ -1,5 +1,7 @@
 {
   "en": {
+    "ui.agent_allow_captures": "Allow assistant view captures without asking",
+    "ui.agent_allow_captures_note": "Lets capture_view and similar read-only screenshots run without an Allow prompt (on by default).",
     "ui.agent_auto_attach_view": "Attach a view after geometry tools",
     "ui.agent_auto_attach_view_note": "When on, a successful call_command or batch from the in-app assistant also sends a picture of the design to the model. Off by default.",
     "ui.agent_fallback_profile": "Try the alternate URL on connect errors",

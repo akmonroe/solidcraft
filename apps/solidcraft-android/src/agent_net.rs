@@ -57,7 +57,7 @@ impl Secrets for FileSecrets {
 
 fn agent_http_response(r: &HttpRequest) -> Result<ureq::http::Response<ureq::Body>, String> {
     let tls = ureq::tls::TlsConfig::builder()
-        .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+        .root_certs(ureq::tls::RootCerts::WebPki)
         .unversioned_rustls_crypto_provider(std::sync::Arc::new(rustls::crypto::ring::default_provider()))
         .build();
     let agent: ureq::Agent = ureq::Agent::config_builder()

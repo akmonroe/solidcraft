@@ -3950,6 +3950,20 @@ pub fn undo_changes(app: &mut SolveApp, index: usize) {
     }
 }
 
+/// After undo/redo, keep each Changes card's `(undone)` label in sync with the live history:
+/// clear it when a Redo has put the design back at that message's mark.
+pub fn sync_changes_undone(chat: &mut AgentChat, session: &solidcraft_engine::Session) {
+    for item in &mut chat.items {
+        let Item::Changes { revision, history, undone, .. } = item else { continue };
+        if !*undone {
+            continue;
+        }
+        if revision.is(&session.doc) && UndoMark::reached(history, &session.undo) {
+            *undone = false;
+        }
+    }
+}
+
 /// The pending proposal's native command, if it still belongs to the design being shown.
 pub(crate) fn hole_review_commands(app: &mut SolveApp) -> Option<Vec<(String, Value)>> {
     let review = app.agent_chat.held.iter().find_map(|held| held.review.as_ref())?;
@@ -4204,7 +4218,9 @@ fn pump_tools_for(
         } else {
             (tool, always)
         };
+        let capture_ok = preferences.agent_allow_captures && matches!(req.method.as_str(), "ui.render" | "ui.screenshot");
         let verdict = match judged {
+            gate::Verdict::Ask(_) if capture_ok => gate::Verdict::Run { change: false },
             gate::Verdict::Ask(_) if !plugin_run && (mode == agents::Mode::All || always) => gate::Verdict::Run { change: true },
             gate::Verdict::Run { change: true } if mode == agents::Mode::Ask && !always => {
                 gate::Verdict::Ask(gate::describe(&req.method, &req.params))

@@ -373,6 +373,8 @@ fn capability_warning(model: &str, tools: Option<bool>) -> Option<String> {
 
 /// Open the Add agent dialog.
 pub fn open_add(app: &mut SolveApp) {
+    // Close the phone Assistant sheet so the modal Add card is not covered by its title strip.
+    crate::phone::close(app);
     let preset = agents::OPENAI_PRESETS.first();
     app.agent_chat.settings.add = Some(AddState {
         base_url: preset.map(|p| p.base_url.to_string()).unwrap_or_default(),
@@ -805,6 +807,11 @@ fn panel_section(app: &mut SolveApp, ui: &mut egui::Ui) {
                 let response = ui_kit::checkbox(ui, tr!("ui.agent_fallback_profile"), &mut app.preferences.agent_fallback_profile)
                     .backing_on_hover_text(tr!("ui.agent_fallback_profile_note"));
                 solidcraft_ui_registry::publish_handle("prefs:agent_fallback_profile", response.rect.center());
+            });
+            ui_kit::row(ui, "", |ui| {
+                let response = ui_kit::checkbox(ui, tr!("ui.agent_allow_captures"), &mut app.preferences.agent_allow_captures)
+                    .backing_on_hover_text(tr!("ui.agent_allow_captures_note"));
+                solidcraft_ui_registry::publish_handle("prefs:agent_allow_captures", response.rect.center());
             });
             ui_kit::row(ui, "", |ui| {
                 let response = ui_kit::checkbox(ui, tr!("ui.agent_auto_attach_view"), &mut app.preferences.agent_auto_attach_view)
@@ -1605,9 +1612,11 @@ pub fn dialog(app: &mut SolveApp, ctx: &egui::Context) {
     // Editing keeps the agent's kind: the kind switch is for adding only.
     let editing = app.agent_chat.settings.add.as_ref().is_some_and(|s| s.editing.is_some());
     let (title, ok) = if editing { ("ui.ai_edit_agent_title", "ui.ai_save") } else { ("ui.ai_add_agent_title", "ui.ai_add") };
+    // Modal so the card sits above the phone Assistant sheet (Foreground), not under it.
     let (closed, action) = ui_kit::Window::new(egui::Id::unique("sc_ai_add"), "settings", tr_by_id(title))
         .cards(2.0)
         .fields()
+        .as_modal()
         .actions(tr_by_id(ok), "Cancel", None)
         .show(ctx, true, |ui| {
             let Some(s) = app.agent_chat.settings.add.as_mut() else { return };

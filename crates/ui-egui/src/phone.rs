@@ -462,8 +462,9 @@ fn drawer(app: &mut SolveApp, ctx: &egui::Context, frame: &Frame) {
         if app.phone.open.is_some() && (scrim.clicked() || scrim.drag_started()) {
             close_now = true;
         }
-        // The drawer's own room takes the taps and drags its content leaves, so only a tap outside it closes it.
-        let _ = ui.interact(room, ui.scope_id().with("room"), Sense::click_and_drag());
+        // Absorb leftover clicks so they do not pass through to the view. Use click only: a drag
+        // sense here steals swipe scrolling from the chat and Preferences ScrollAreas inside.
+        let _ = ui.interact(room, ui.scope_id().with("room"), Sense::click());
         crate::scenario::publish_rect("phone:drawer", room);
         let panel = Container::new(ui.ctx(), Surface::Panel);
         let fill = panel.frame(ui.ctx(), t.panel, Side::Left);

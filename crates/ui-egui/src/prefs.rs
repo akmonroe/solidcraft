@@ -1936,6 +1936,8 @@ fn set_theme_follow(app: &mut SolveApp, value: &serde_json::Value, available: bo
 
 /// Open the dialog at a page.
 pub fn open_at(app: &mut SolveApp, page: usize) {
+    // Phone drawers (Assistant, Browser, …) sit on Foreground and steal swipes from Preferences.
+    crate::phone::close(app);
     if !app.prefs_window.shell.open {
         app.prefs_window.plugin_limit_inputs = None;
     }

@@ -493,6 +493,12 @@ struct Shell {
     away: bool,
     /// Unsaved designs from the run before are still opening (`resume::RESTORING`).
     restoring: bool,
+    /// Crash summaries from the previous run; reopen/restore waits until the viewport pipeline
+    /// worker is started and at least one logic frame has painted (avoids a long stall / ANR on
+    /// first tap during GPU startup).
+    pending_resume: Option<Vec<solidcraft_engine::crash::Summary>>,
+    /// Logic frames since `Shell::new`; resume runs once this is past the first paint.
+    startup_frames: u8,
 }
 
 /// How often the settings are compared with those written (they are written when they differ).
@@ -552,9 +558,10 @@ impl Shell {
             first_start: stored.is_none(),
             away: false,
             restoring: false,
+            pending_resume: Some(crashed),
+            startup_frames: 0,
         };
         shell.written_prefs = Some(shell.solve.prefs());
-        shell.resume(&crashed);
         if let Some((requested, previous)) = &shell.graphics.reverted {
             let (requested, previous) =
                 (solidcraft_ui_egui::prefs::graphics_backend_label(requested), solidcraft_ui_egui::prefs::graphics_backend_label(previous));
@@ -894,7 +901,23 @@ impl eframe::App for Shell {
             solidcraft_engine::crash::background(false);
         }
         self.solve.session.crash_journal = solidcraft_engine::crash::enabled();
+        // Start the viewport pipeline worker before reopen/restore so the first frames stay
+        // responsive (avoids a long ANR on first tap while SwiftShader compiles shaders).
         self.gpu_step();
+        self.startup_frames = self.startup_frames.saturating_add(1);
+        // Frame 1: spawn the GPU worker and paint. Frame 2+: reopen/restore crashed designs.
+        let worker_going = match &self.gpu {
+            None => true,
+            Some(gpu) => gpu.job.is_some(),
+        };
+        if self.startup_frames >= 2
+            && worker_going
+            && let Some(crashed) = self.pending_resume.take()
+        {
+            self.resume(&crashed);
+        } else if self.pending_resume.is_some() {
+            ctx.request_repaint();
+        }
         self.solve.logic(ctx);
         if self.restoring && self.solve.file_load.idle() {
             self.restoring = false;

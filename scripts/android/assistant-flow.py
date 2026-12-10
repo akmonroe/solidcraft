@@ -123,6 +123,11 @@ def has_error_notice(state: dict) -> bool:
 
 def capture_view_succeeded(state: dict) -> bool:
     for item in state.get("items") or []:
+        if item.get("approval") and item.get("answer") is None:
+            # A pending capture approval means the turn did not finish the render.
+            title = str(item.get("approval") or item.get("title") or "").lower()
+            if "render" in title or "capture" in title or "screenshot" in title:
+                return False
         if not item.get("tool"):
             continue
         title = str(item.get("title", "")).lower()
@@ -130,8 +135,10 @@ def capture_view_succeeded(state: dict) -> bool:
             continue
         status = str(item.get("status", "")).lower()
         output = str(item.get("output", "")).lower()
-        if "fail" in status or "no renderer" in output or "render failed" in output:
+        if "fail" in status or "no renderer" in output or "render failed" in output or "not run" in output:
             return False
+        if "completed" in status and ("bytes" in output or "png" in output or "renderer" in output or "width" in output):
+            return True
         if "completed" in status or "image" in output or "png" in output or "data:image" in output:
             return True
     for item in state.get("items") or []:
@@ -206,6 +213,56 @@ def try_prefs_assistant(flow: Flow) -> None:
         flow.check("open Assistant preferences page", False, str(error))
 
 
+def check_https_openai(flow: Flow) -> None:
+    """Hosted HTTPS to api.openai.com must not panic; expect auth failure (401) or similar."""
+    try:
+        flow.control.call(
+            "ui.agent_chat",
+            {
+                "add_agent": {
+                    "id": "hosted",
+                    "name": "Hosted",
+                    "kind": "api",
+                    "base_url": "https://api.openai.com/v1",
+                    "alternate_base_url": "",
+                    "model": "gpt-4o",
+                    "allow_insecure_http": False,
+                    "request_timeout_s": 60,
+                },
+                "agent": "hosted",
+                "open": True,
+                "new_chat": True,
+                "connect": True,
+            },
+        )
+    except RuntimeError as error:
+        flow.check("HTTPS OpenAI connect does not panic", False, str(error))
+        return
+    end = time.time() + 90
+    last = None
+    while time.time() < end:
+        last = agent_state(flow)
+        note = str(last.get("modelsNote") or "")
+        if note or last.get("state") in ("ready", "failed"):
+            # Give models listing a moment after Ready.
+            if note or time.time() > end - 5:
+                break
+        time.sleep(1.5)
+        last = agent_state(flow)
+    note = str((last or {}).get("modelsNote") or "").lower()
+    log = sh("logcat", "-d")
+    panicked = "rustls-platform-verifier" in log or "Expect rustls-platform-verifier" in log
+    authish = any(token in note for token in ("401", "unauthorized", "invalid", "api key", "authentication", "forbidden", "403", "couldn't list", "failed"))
+    # Ready with empty note can mean listing still pending; treat panic as hard fail.
+    flow.check("HTTPS to api.openai.com does not panic", not panicked, "rustls-platform-verifier in logcat" if panicked else "")
+    flow.check(
+        "HTTPS OpenAI models request returns an auth/list error (not a TLS panic)",
+        (not panicked) and (authish or (last or {}).get("state") in ("ready", "failed")),
+        {"state": (last or {}).get("state"), "modelsNote": (last or {}).get("modelsNote")},
+    )
+    flow.shot("https-openai")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--no-video", action="store_true")
@@ -227,6 +284,9 @@ def main() -> int:
         flow.check("AI features on after fresh start", flow.control.call("ui.prefs", {}).get("ai_features", True))
 
         try_prefs_assistant(flow)
+
+        print("HTTPS OpenAI models check")
+        check_https_openai(flow)
 
         state = configure_mock_agent(flow, args.port)
         flow.check(

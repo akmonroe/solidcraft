@@ -1300,6 +1300,8 @@ pub struct Window<'a> {
     left_slot: bool,
     wrap_actions: bool,
     page_header_in_titlebar: bool,
+    /// Input-blocking modal (egui Modal, above Foreground sheets) instead of a movable Middle window.
+    modal: bool,
 }
 
 impl<'a> Window<'a> {
@@ -1326,7 +1328,14 @@ impl<'a> Window<'a> {
             left_slot: false,
             wrap_actions: false,
             page_header_in_titlebar: false,
+            modal: false,
         }
+    }
+
+    /// Draw as an input-blocking modal above Foreground sheets (phone Assistant drawer, etc.).
+    pub fn as_modal(mut self) -> Self {
+        self.modal = true;
+        self
     }
 
     /// Pin the card at `align` of the screen, `offset` away (it then no longer moves).
@@ -1432,7 +1441,8 @@ impl<'a> Window<'a> {
 
     /// Draw shared header, content and optional footer, retaining the caller's IDs.
     pub fn show(self, ctx: &egui::Context, valid: bool, body: impl FnOnce(&mut Ui)) -> (bool, super::Action) {
-        self.surface(ctx, false, |ui| self.content(ui, valid, body, |_| {}))
+        let modal = self.modal;
+        self.surface(ctx, modal, |ui| self.content(ui, valid, body, |_| {}))
     }
 
     /// A pinned left action slot, independent of the right-aligned footer buttons.
@@ -1444,7 +1454,8 @@ impl<'a> Window<'a> {
         left: impl FnOnce(&mut Ui),
     ) -> (bool, super::Action) {
         self.left_slot = true;
-        self.surface(ctx, false, |ui| self.content(ui, valid, body, left))
+        let modal = self.modal;
+        self.surface(ctx, modal, |ui| self.content(ui, valid, body, left))
     }
 
     pub fn content(&self, ui: &mut Ui, valid: bool, body: impl FnOnce(&mut Ui), left: impl FnOnce(&mut Ui)) -> (bool, super::Action) {

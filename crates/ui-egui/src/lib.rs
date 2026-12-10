@@ -2449,6 +2449,7 @@ impl SolveApp {
             Some("component.finish_edit") => r.and_then(|v| edit_in_place::finish_command(self).map(|queued| with_queued(v, queued))),
             Some("edit.undo" | "edit.redo") if r.is_ok() => {
                 self.agent_chat.clear_model_changes();
+                agent_chat::sync_changes_undone(&mut self.agent_chat, &self.session);
                 if let Some(mut tool) = self.tool.take() {
                     crate::sketch_line_arc::rejoin(self, &mut tool);
                     if !tool.pts.is_empty() && !tool.dims.is_empty() {
@@ -6478,6 +6479,11 @@ impl SolveApp {
                 let _ = req.reply.send(json!({"ok": false, "error": error}));
             }
         }
+    }
+
+    /// Drain held control / chat requests now (e.g. right after the user allows a tool).
+    pub(crate) fn drain_control_now(&mut self, ctx: &egui::Context) {
+        self.drain_control(ctx);
     }
 
     fn drain_control(&mut self, ctx: &egui::Context) {
