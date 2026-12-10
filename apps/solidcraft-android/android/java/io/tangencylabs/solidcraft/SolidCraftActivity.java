@@ -1,11 +1,13 @@
 package io.tangencylabs.solidcraft;
 
+import android.Manifest;
 import android.app.NativeActivity;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.ContentResolver;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.database.Cursor;
 import android.graphics.Color;
 import android.net.Uri;
@@ -60,16 +62,28 @@ public final class SolidCraftActivity extends NativeActivity {
     /** Rust's (src/java.rs): asks the app for a frame, so a queued event is read at once. */
     private static native void nativeWake();
 
+    /**
+     * Periodic poke from {@link AssistantService} while a turn runs in the background: runs a
+     * logic pass even when the window is gone after Suspended.
+     */
+    public static void pulseAssistantLogic() {
+        wake();
+    }
+
     private static final Object LOCK = new Object();
     /** The events not yet taken; guarded by {@link #LOCK}. */
     private static JSONArray events = new JSONArray();
     /** At most this many events wait; a flood beyond it is dropped. */
     private static final int MAX_EVENTS = 4096;
 
+    private static final int REQ_POST_NOTIFICATIONS = 5806;
+
     /** The running Activity, for the Rust side's calls; null once it is destroyed. */
     private static volatile SolidCraftActivity current;
     /** The application, for document copies that outlive an Activity. */
     private static volatile Context application;
+    /** True after we have asked for POST_NOTIFICATIONS once this process. */
+    private static volatile boolean askedNotifications;
 
     private TextInput input;
     private boolean keyboardWanted;
@@ -283,8 +297,11 @@ public final class SolidCraftActivity extends NativeActivity {
         super.onDestroy();
         // The library's event loop cannot start again in this process: a new Activity starts in a
         // new one. android_main has returned by now (its state is saved), and normally the
-        // process has already ended with it.
-        Process.killProcess(Process.myPid());
+        // process has already ended with it. Keep the process only while the assistant foreground
+        // service is still finishing a turn (window gone / Suspended path); otherwise end it.
+        if (!AssistantService.isActive()) {
+            Process.killProcess(Process.myPid());
+        }
     }
 
     // ---- The event queue ------------------------------------------------------------------------
@@ -681,6 +698,67 @@ public final class SolidCraftActivity extends NativeActivity {
         SolidCraftActivity activity = current;
         if (activity != null) {
             activity.runOnUiThread(activity::finishAndRemoveTask);
+        }
+    }
+
+    // ---- Assistant foreground service -----------------------------------------------------------
+
+    /**
+     * Ask for POST_NOTIFICATIONS once (Android 13+). Denial does not block the foreground
+     * service or the agent loop; only the finished-notification may be silent.
+     */
+    public static void ensureNotificationPermission() {
+        if (Build.VERSION.SDK_INT < 33) {
+            return;
+        }
+        SolidCraftActivity activity = current;
+        if (activity == null || askedNotifications) {
+            return;
+        }
+        askedNotifications = true;
+        if (activity.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+                == PackageManager.PERMISSION_GRANTED) {
+            return;
+        }
+        activity.runOnUiThread(() -> activity.requestPermissions(
+                new String[] {Manifest.permission.POST_NOTIFICATIONS},
+                REQ_POST_NOTIFICATIONS));
+    }
+
+    /** Start or refresh the assistant foreground service (ongoing notification). */
+    public static void assistantWorking(String step) {
+        Context ctx = application;
+        if (ctx == null) {
+            return;
+        }
+        ensureNotificationPermission();
+        AssistantService.startWorking(ctx, step);
+    }
+
+    public static void assistantProgress(String step) {
+        Context ctx = application;
+        if (ctx == null) {
+            return;
+        }
+        AssistantService.updateProgress(ctx, step);
+    }
+
+    public static void assistantFinished(boolean ok, String summary) {
+        Context ctx = application;
+        if (ctx == null) {
+            return;
+        }
+        AssistantService.finish(ctx, ok, summary);
+    }
+
+    /** Notification Stop action: queue a cancel for the Rust agent loop and wake it. */
+    public static void requestAssistantStop() {
+        try {
+            JSONObject event = new JSONObject();
+            event.put("kind", "assistant_stop");
+            post(event);
+        } catch (JSONException e) {
+            Log.e(TAG, "assistant_stop", e);
         }
     }
 }

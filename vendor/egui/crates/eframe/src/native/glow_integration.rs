@@ -532,6 +532,29 @@ impl WinitApp for GlowWinitApp<'_> {
         }
     }
 
+    fn run_logic_without_window(
+        &mut self,
+        _event_loop: &ActiveEventLoop,
+        viewport_id: ViewportId,
+    ) -> Result<EventResult> {
+        if viewport_id != ViewportId::ROOT {
+            return Ok(EventResult::Wait);
+        }
+        let Some(running) = &mut self.running else {
+            return Ok(EventResult::Wait);
+        };
+        let mut raw_input = egui::RawInput::default();
+        raw_input.time = Some(running.integration.beginning.elapsed().as_secs_f64());
+        let _ = running
+            .integration
+            .update_logic_only(running.app.as_mut(), raw_input);
+        Ok(if running.integration.should_close() {
+            EventResult::CloseRequested
+        } else {
+            EventResult::Wait
+        })
+    }
+
     fn resumed(&mut self, event_loop: &ActiveEventLoop) -> crate::Result<EventResult> {
         log::debug!("Event::Resumed");
 

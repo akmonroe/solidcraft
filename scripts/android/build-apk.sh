@@ -121,7 +121,7 @@ mapfile -t classes < <(find "$stage/classes" -name '*.class' | sort)
 "$SC_ANDROID_BUILD_TOOLS_DIR/d8" --release --min-api "$SC_ANDROID_MIN_SDK" --lib "$SC_ANDROID_JAR" --output "$stage/dex" "${classes[@]}"
 
 echo "Linking the manifest and resources"
-permissions='<uses-permission android:name="android.permission.INTERNET" />'
+permissions='<uses-permission android:name="android.permission.INTERNET" /><uses-permission android:name="android.permission.FOREGROUND_SERVICE" /><uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" /><uses-permission android:name="android.permission.POST_NOTIFICATIONS" /><uses-permission android:name="android.permission.WAKE_LOCK" />'
 link_flags=()
 if [ "$test_build" = 1 ]; then
     link_flags=(--debug-mode)

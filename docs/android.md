@@ -147,6 +147,12 @@ changes without asking, and an app ended in the background is not reported as a 
 screen, a keyboard cover, split screen and DeX are configuration changes the app handles itself:
 they don't restart it.
 
+While the in-app AI assistant is mid-turn, a `dataSync` foreground service keeps the process
+alive: the agent loop (provider HTTP and tool calls) continues under a partial wake lock with an
+ongoing notification (Stop cancels the turn). Logic keeps running after `Suspended` drops the
+window via `UserEvent::RunLogicNow`. When the turn finishes, a normal notification replaces the
+ongoing one. `scripts/android/background-smoke.sh` exercises Home mid-run, Stop, and screen-off.
+
 ## Graphics
 
 Preferences › Graphics › Graphics API: **Automatic** offers wgpu both Vulkan and OpenGL ES, and

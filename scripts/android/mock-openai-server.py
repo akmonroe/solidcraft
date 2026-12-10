@@ -236,6 +236,10 @@ class Handler(BaseHTTPRequestHandler):
 
         messages = body.get("messages") or []
         phase = next_phase(messages)
+        # Delays so background / Home mid-run tests can leave the app before the turn ends.
+        delay_s = float(os.environ.get("MOCK_DELAY_S", "1.5") or "0")
+        if delay_s > 0:
+            time.sleep(delay_s)
         message = assistant_message(phase)
         if body.get("stream"):
             stream_sse(self, message)

@@ -223,6 +223,17 @@ pub trait WinitApp {
         mode: PassMode,
     ) -> crate::Result<EventResult>;
 
+    /// SolidCraft / Android: run the root viewport's logic pass when there is no window
+    /// (after `Suspended` dropped it). Keeps the in-app assistant tool loop alive in a
+    /// foreground service while the Activity is backgrounded.
+    fn run_logic_without_window(
+        &mut self,
+        _event_loop: &ActiveEventLoop,
+        _viewport_id: ViewportId,
+    ) -> crate::Result<EventResult> {
+        Ok(EventResult::Wait)
+    }
+
     fn suspended(&mut self, event_loop: &ActiveEventLoop) -> crate::Result<EventResult>;
 
     fn resumed(&mut self, event_loop: &ActiveEventLoop) -> crate::Result<EventResult>;

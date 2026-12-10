@@ -184,6 +184,43 @@ pub fn quit() {
     call("quit", |env, class| env.call_static_method(class, jni_str!("quit"), jni_sig!("()V"), &[]).map(drop));
 }
 
+/// Ask for POST_NOTIFICATIONS once (Android 13+); denial does not block the agent loop.
+pub fn ensure_notification_permission() {
+    call("ensureNotificationPermission", |env, class| {
+        env.call_static_method(class, jni_str!("ensureNotificationPermission"), jni_sig!("()V"), &[]).map(drop)
+    });
+}
+
+/// Start or refresh the assistant foreground service with progress text `step`.
+pub fn assistant_working(step: &str) {
+    call("assistantWorking", |env, class| {
+        let step = env.new_string(step)?;
+        env.call_static_method(class, jni_str!("assistantWorking"), jni_sig!("(Ljava/lang/String;)V"), &[JValue::Object(&step)])
+            .map(drop)
+    });
+}
+
+pub fn assistant_progress(step: &str) {
+    call("assistantProgress", |env, class| {
+        let step = env.new_string(step)?;
+        env.call_static_method(class, jni_str!("assistantProgress"), jni_sig!("(Ljava/lang/String;)V"), &[JValue::Object(&step)])
+            .map(drop)
+    });
+}
+
+pub fn assistant_finished(ok: bool, summary: &str) {
+    call("assistantFinished", |env, class| {
+        let summary = env.new_string(summary)?;
+        env.call_static_method(
+            class,
+            jni_str!("assistantFinished"),
+            jni_sig!("(ZLjava/lang/String;)V"),
+            &[JValue::Bool(ok), JValue::Object(&summary)],
+        )
+        .map(drop)
+    });
+}
+
 /// `SolidCraftActivity.nativeWake()`: the Activity queued an event, so the app takes a frame to
 /// read it. Called on the Java main thread; it only asks for a repaint, and never unwinds into
 /// Java.
@@ -191,6 +228,7 @@ pub fn quit() {
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_io_tangencylabs_solidcraft_SolidCraftActivity_nativeWake(_env: *mut jni::sys::JNIEnv, _class: jni::sys::jclass) {
     let _ = std::panic::catch_unwind(|| {
+        crate::assistant::wake_logic();
         if let Some(ctx) = WAKE.get() {
             ctx.request_repaint();
         }

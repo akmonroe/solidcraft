@@ -1304,6 +1304,9 @@ impl Worker {
         let tx = self.tools_tx.as_ref().ok_or_else(|| "no SolidCraft tools in this session".to_string())?;
         let (req, rx) = ControlRequest::new(method, params);
         tx.send(req).map_err(|_| "the SolidCraft tools channel closed".to_string())?;
+        // Wake the UI/logic pass so `drain_control` runs while we wait — required when the Android
+        // window is gone and only `UserEvent::RunLogicNow` keeps App::logic ticking.
+        (self.wake)();
         let deadline = std::time::Instant::now() + TOOL_TIMEOUT;
         loop {
             if self.cancel.load(Ordering::Relaxed) {
@@ -1317,7 +1320,9 @@ impl Worker {
                     }
                     return Err(reply.get("error").and_then(Value::as_str).unwrap_or("error").to_string());
                 }
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) if std::time::Instant::now() < deadline => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) if std::time::Instant::now() < deadline => {
+                    (self.wake)();
+                }
                 Err(_) => return Err("the SolidCraft tools did not answer".into()),
             }
         }
@@ -1366,6 +1371,9 @@ impl Worker {
         let path_s = path.to_string_lossy().into_owned();
         let render = match self.control_call("ui.render", json!({"path": path_s, "width": w, "height": h, "grid": false, "axes": false})) {
             Ok(v) => v,
+            Err(_e) if super::background_capture_skip() => {
+                return ToolOutput::plain("view capture unavailable while app is in background".into(), true);
+            }
             Err(e) => return ToolOutput::plain(e, true),
         };
         let png = match std::fs::read(&path) {

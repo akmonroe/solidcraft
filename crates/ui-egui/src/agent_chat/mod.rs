@@ -50,7 +50,8 @@ pub(crate) mod tab_status;
 mod times;
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::sync::mpsc::{Receiver, Sender};
 
 use serde_json::{Value, json};
@@ -79,6 +80,34 @@ pub use panel::toggle;
 pub use panel::toggle_shortcut;
 pub(crate) use panel::tool_space;
 use solidcraft_ui_text::tr;
+
+/// Host-installed wake that runs alongside `Context::request_repaint` (Android: `RunLogicNow`
+/// so the agent loop keeps ticking after `Suspended` drops the window).
+static EXTRA_WAKE: OnceLock<Arc<dyn Fn() + Send + Sync>> = OnceLock::new();
+/// When set, `capture_view` skips gracefully if a headless render fails (app backgrounded).
+static BACKGROUND_CAPTURE_SKIP: AtomicBool = AtomicBool::new(false);
+
+/// Install an extra wake used by API / ACP agent workers (and tool waits). Safe to call once.
+pub fn set_extra_wake(wake: impl Fn() + Send + Sync + 'static) {
+    let _ = EXTRA_WAKE.set(Arc::new(wake));
+}
+
+/// While true, a failed `capture_view` while the app is away returns a short skip message instead
+/// of a raw renderer error (Android Suspended / no surface).
+pub fn set_background_capture_skip(skip: bool) {
+    BACKGROUND_CAPTURE_SKIP.store(skip, Ordering::Relaxed);
+}
+
+pub(crate) fn background_capture_skip() -> bool {
+    BACKGROUND_CAPTURE_SKIP.load(Ordering::Relaxed)
+}
+
+fn wake_host(ctx: &egui::Context) {
+    ctx.request_repaint();
+    if let Some(extra) = EXTRA_WAKE.get() {
+        extra();
+    }
+}
 
 /// Most entries kept in the conversation; older ones are dropped.
 const MAX_ITEMS: usize = 2000;
@@ -1331,7 +1360,11 @@ impl AgentChat {
             Event::Ready { agent, images } => {
                 self.agent = agent;
                 self.images = images;
-                self.state = Some(State::Ready);
+                // A late Ready (models list, new-session ack) must not clear Busy mid-turn: the
+                // Android foreground service keys off Busy and would stop while tools still run.
+                if self.state() != State::Busy {
+                    self.state = Some(State::Ready);
+                }
                 self.picking = Some(false);
                 // Keep the mode across a new chat.
                 if self.config_options.is_none()
@@ -1771,7 +1804,7 @@ pub(crate) fn connect_on(
     let plans = cwd.join(acp::PLANS_FOLDER);
     tidy_plans(&plans, std::time::SystemTime::now());
     chat.plans = Some(plans);
-    let start = backend::StartContext { cwd, bridge, tools: chat.tools_tx.clone(), wake: Box::new(move || wake.request_repaint()) };
+    let start = backend::StartContext { cwd, bridge, tools: chat.tools_tx.clone(), wake: Box::new(move || wake_host(&wake)) };
     let started: Result<Box<dyn ChatBackend>, String> = match entry.kind {
         agents::Kind::Acp if entry.argv.is_empty() => Err(tr!("ui.agent_chat_none_found").to_string()),
         agents::Kind::Acp => acp_client::AcpBackend::start(&entry.argv, start).map(|b| Box::new(b) as Box<dyn ChatBackend>),
@@ -1945,7 +1978,7 @@ pub(crate) fn startup_probe_targets(entries: &[agents::Entry], primary_id: &str,
 fn start_model_probe(entry: &agents::Entry, services: &crate::Services, ctx: &egui::Context) -> Option<Box<dyn ChatBackend>> {
     let key = if entry.kind.is_api() && entry.key { services.secrets.as_ref()?.get(&entry.id).ok()? } else { None };
     let wake = ctx.clone();
-    let start = backend::StartContext { cwd: working_dir(), bridge: None, tools: None, wake: Box::new(move || wake.request_repaint()) };
+    let start = backend::StartContext { cwd: working_dir(), bridge: None, tools: None, wake: Box::new(move || wake_host(&wake)) };
     match entry.kind {
         agents::Kind::Acp if !entry.argv.is_empty() => {
             acp_client::AcpBackend::start(&entry.argv, start).ok().map(|b| Box::new(b) as Box<dyn ChatBackend>)
