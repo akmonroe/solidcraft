@@ -356,3 +356,19 @@ fn the_system_keyboard_takes_the_tool_bars_room() {
     assert!(!f.bar.is_positive() && f.view == f.domain, "{f:?}");
     assert!(handle_at("phone:more").is_none());
 }
+
+#[test]
+fn with_the_keyboard_up_the_assistant_drawer_uses_most_of_the_view() {
+    let mut h = phone_with_ai(PORTRAIT);
+    h.app.set_phone_layout(true, true);
+    click(&mut h, "phone:assistant");
+    settle(&mut h);
+    let f = frame(&h);
+    let drawer = rect_of("phone:drawer").expect("the Assistant drawer");
+    assert!(
+        drawer.height() >= f.view.height() * 0.9,
+        "prompt stays in view above the IME: drawer {drawer:?} view {:?}",
+        f.view
+    );
+    assert_eq!(drawer.bottom(), f.view.bottom(), "drawer sits on the content bottom (above the IME inset)");
+}
