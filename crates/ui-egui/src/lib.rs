@@ -5664,6 +5664,15 @@ impl SolveApp {
         }
         self.step_view_animation(ctx);
         self.poll_control_jobs(ctx);
+        // Agent tools are gated in `agent_chat::poll` (`pump_tools`). When only `logic` runs
+        // (Android Suspended / no window), that must still happen or tool calls stall forever.
+        if self.agent_chat.state() == agent_chat::State::Busy
+            || self.agent_chat.has_held()
+            || self.chat_jobs.has_chat_work()
+            || self.docs.background_mut().any(|s| s.jobs.chat_jobs.has_chat_work() || s.agent_chat.state() == agent_chat::State::Busy)
+        {
+            agent_chat::poll(self, ctx);
+        }
         self.drain_control(ctx);
         self.follow_view_request(true);
         self.return_from_extrude_view();

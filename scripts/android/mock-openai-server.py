@@ -5,10 +5,14 @@
 
 Endpoints:
   GET  /v1/models              -> lists ``flash-next``
-  POST /v1/chat/completions    -> scripted plate-build agent (batch, capture_view, done text)
+  POST /v1/chat/completions    -> multi-step plate agent:
+                                  inspect_design → call_command → batch → undo → batch → capture_view → done
 
 Set ``MOCK_BUSY=1`` or pass ``?busy=1`` on chat/completions to return HTTP 429. Accepts any
 Bearer token. Request bodies are logged; Authorization values are masked.
+
+``MOCK_DELAY_S`` (default 1.5) sleeps before each completion so Home / screen-off mid-run tests
+can leave the Activity before tools finish.
 """
 
 from __future__ import annotations
@@ -33,6 +37,17 @@ PLATE_BATCH = {
         {"command": "solid.extrude", "params": {"distance": 5}},
     ]
 }
+
+# Phases must stay multi-step so background QA can prove tools run while the Activity is stopped.
+PHASES = (
+    "inspect",
+    "call_command",
+    "batch",
+    "undo",
+    "batch2",
+    "capture",
+    "text",
+)
 
 
 def mask_auth(headers: dict[str, str]) -> dict[str, str]:
@@ -77,9 +92,8 @@ def should_plate_agent(messages: list) -> bool:
     if tool_result_count(messages) > 0:
         return True
     text = user_text(messages).lower()
-    if "plate" in text or "40x20" in text or "40×20" in text:
+    if "plate" in text or "40x20" in text or "40×20" in text or "hole" in text:
         return True
-    # First user turn with no prior tool results: run the plate script anyway.
     users = sum(1 for message in messages if message.get("role") == "user")
     tools = tool_result_count(messages)
     return users >= 1 and tools == 0
@@ -88,40 +102,83 @@ def should_plate_agent(messages: list) -> bool:
 def next_phase(messages: list) -> str:
     if not should_plate_agent(messages):
         return "text"
-    if not had_tool(messages, "batch"):
+    if not had_tool(messages, "inspect"):
+        return "inspect"
+    if not had_tool(messages, "callcmd"):
+        return "call_command"
+    if not had_tool(messages, "batch_1"):
         return "batch"
+    if not had_tool(messages, "undo"):
+        return "undo"
+    if not had_tool(messages, "batch_2"):
+        return "batch2"
     if not had_tool(messages, "capture"):
         return "capture"
     return "text"
 
 
+def tool_call(call_id: str, name: str, arguments: dict) -> dict:
+    return {
+        "id": call_id,
+        "type": "function",
+        "function": {"name": name, "arguments": json.dumps(arguments)},
+    }
+
+
 def assistant_message(phase: str) -> dict:
+    if phase == "inspect":
+        return {
+            "role": "assistant",
+            "content": "Inspecting the empty design first.",
+            "tool_calls": [tool_call("tc_inspect_1", "inspect_design", {"measure": True})],
+        }
+    if phase == "call_command":
+        return {
+            "role": "assistant",
+            "content": "Fitting the view before modeling.",
+            "tool_calls": [
+                tool_call(
+                    "tc_callcmd_1",
+                    "call_command",
+                    {"id": "view.fit", "params": {}},
+                )
+            ],
+        }
     if phase == "batch":
         return {
             "role": "assistant",
             "content": "Building the plate with a center hole.",
             "tool_calls": [
-                {
-                    "id": "tc_batch_1",
-                    "type": "function",
-                    "function": {
-                        "name": "batch",
-                        "arguments": json.dumps({"commands": PLATE_BATCH["commands"], "rollback": True}),
-                    },
-                }
+                tool_call(
+                    "tc_batch_1",
+                    "batch",
+                    {"commands": PLATE_BATCH["commands"], "rollback": True},
+                )
+            ],
+        }
+    if phase == "undo":
+        return {
+            "role": "assistant",
+            "content": "Undoing once to exercise edit.undo while backgrounded.",
+            "tool_calls": [tool_call("tc_undo_1", "undo", {})],
+        }
+    if phase == "batch2":
+        return {
+            "role": "assistant",
+            "content": "Rebuilding after undo.",
+            "tool_calls": [
+                tool_call(
+                    "tc_batch_2",
+                    "batch",
+                    {"commands": PLATE_BATCH["commands"], "rollback": True},
+                )
             ],
         }
     if phase == "capture":
         return {
             "role": "assistant",
             "content": None,
-            "tool_calls": [
-                {
-                    "id": "tc_capture_1",
-                    "type": "function",
-                    "function": {"name": "capture_view", "arguments": json.dumps({"view": "iso"})},
-                }
-            ],
+            "tool_calls": [tool_call("tc_capture_1", "capture_view", {"view": "iso"})],
         }
     return {"role": "assistant", "content": DONE_TEXT}
 
@@ -236,6 +293,7 @@ class Handler(BaseHTTPRequestHandler):
 
         messages = body.get("messages") or []
         phase = next_phase(messages)
+        print(f"[mock-openai] phase={phase} tool_results={tool_result_count(messages)}", flush=True)
         # Delays so background / Home mid-run tests can leave the app before the turn ends.
         delay_s = float(os.environ.get("MOCK_DELAY_S", "1.5") or "0")
         if delay_s > 0:

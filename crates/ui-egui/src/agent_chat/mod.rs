@@ -1144,8 +1144,8 @@ impl AgentChat {
     pub(crate) fn start_test_turn(&mut self, session: &solidcraft_engine::Session, target_tab: Option<u64>) {
         start_turn_with_on(self, session, target_tab, "task".into(), false, None, Vec::new(), None, None);
     }
-    #[cfg(test)]
-    pub(crate) fn is_stopped(&self) -> bool {
+    /// True after Stop cancelled the turn (notification or chat). Used by Android FGS finish copy.
+    pub fn is_stopped(&self) -> bool {
         self.stopped
     }
     fn push(&mut self, item: Item) {

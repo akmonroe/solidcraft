@@ -221,6 +221,31 @@ pub fn assistant_finished(ok: bool, summary: &str) {
     });
 }
 
+pub fn assistant_approval_needed(id: u64, title: &str) {
+    call("assistantApprovalNeeded", |env, class| {
+        let title = env.new_string(title)?;
+        env.call_static_method(
+            class,
+            jni_str!("assistantApprovalNeeded"),
+            jni_sig!("(JLjava/lang/String;)V"),
+            &[JValue::Long(id as i64), JValue::Object(&title)],
+        )
+        .map(drop)
+    });
+}
+
+pub fn assistant_clear_approval() {
+    call("assistantClearApproval", |env, class| {
+        env.call_static_method(class, jni_str!("assistantClearApproval"), jni_sig!("()V"), &[]).map(drop)
+    });
+}
+
+pub fn assistant_clear_finished() {
+    call("assistantClearFinished", |env, class| {
+        env.call_static_method(class, jni_str!("assistantClearFinished"), jni_sig!("()V"), &[]).map(drop)
+    });
+}
+
 /// `SolidCraftActivity.nativeWake()`: the Activity queued an event, so the app takes a frame to
 /// read it. Called on the Java main thread; it only asks for a repaint, and never unwinds into
 /// Java.
@@ -232,5 +257,31 @@ pub extern "system" fn Java_io_tangencylabs_solidcraft_SolidCraftActivity_native
         if let Some(ctx) = WAKE.get() {
             ctx.request_repaint();
         }
+    });
+}
+
+/// Notification Stop: set the cancel flag and wake a logic pass while the Activity is stopped.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_tangencylabs_solidcraft_SolidCraftActivity_nativeAssistantStop(
+    _env: *mut jni::sys::JNIEnv,
+    _class: jni::sys::jclass,
+) {
+    let _ = std::panic::catch_unwind(|| {
+        crate::assistant::request_stop();
+    });
+}
+
+/// Approval Allow/Deny from the shade.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_tangencylabs_solidcraft_SolidCraftActivity_nativeAssistantApproval(
+    _env: *mut jni::sys::JNIEnv,
+    _class: jni::sys::jclass,
+    id: jni::sys::jlong,
+    allow: jni::sys::jboolean,
+) {
+    let _ = std::panic::catch_unwind(|| {
+        crate::assistant::request_approval(id as u64, allow);
     });
 }

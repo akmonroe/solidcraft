@@ -1345,6 +1345,10 @@ impl Worker {
     }
 
     fn capture_view_tool(&mut self, args: Value) -> ToolOutput {
+        // Do not wait on a foreground surface: refuse immediately while the host is away.
+        if super::background_capture_skip() {
+            return ToolOutput::plain("view capture unavailable while app is in background".into(), true);
+        }
         let a = match args.as_object() {
             Some(o) => o,
             None => return ToolOutput::plain("arguments must be an object".into(), true),
@@ -1371,9 +1375,6 @@ impl Worker {
         let path_s = path.to_string_lossy().into_owned();
         let render = match self.control_call("ui.render", json!({"path": path_s, "width": w, "height": h, "grid": false, "axes": false})) {
             Ok(v) => v,
-            Err(_e) if super::background_capture_skip() => {
-                return ToolOutput::plain("view capture unavailable while app is in background".into(), true);
-            }
             Err(e) => return ToolOutput::plain(e, true),
         };
         let png = match std::fs::read(&path) {

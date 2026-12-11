@@ -62,6 +62,12 @@ public final class SolidCraftActivity extends NativeActivity {
     /** Rust's (src/java.rs): asks the app for a frame, so a queued event is read at once. */
     private static native void nativeWake();
 
+    /** Cancel the in-flight assistant turn immediately (sets a flag + wakes logic). */
+    private static native void nativeAssistantStop();
+
+    /** Allow (`allow=true`) or deny a held approval by id. */
+    private static native void nativeAssistantApproval(long id, boolean allow);
+
     /**
      * Periodic poke from {@link AssistantService} while a turn runs in the background: runs a
      * logic pass even when the window is gone after Suspended.
@@ -751,14 +757,64 @@ public final class SolidCraftActivity extends NativeActivity {
         AssistantService.finish(ctx, ok, summary);
     }
 
-    /** Notification Stop action: queue a cancel for the Rust agent loop and wake it. */
+    public static void assistantApprovalNeeded(long id, String title) {
+        Context ctx = application;
+        if (ctx == null) {
+            return;
+        }
+        ensureNotificationPermission();
+        AssistantService.approvalNeeded(ctx, id, title);
+    }
+
+    public static void assistantClearApproval() {
+        Context ctx = application;
+        if (ctx == null) {
+            return;
+        }
+        AssistantService.clearApproval(ctx);
+    }
+
+    public static void assistantClearFinished() {
+        Context ctx = application;
+        if (ctx == null) {
+            return;
+        }
+        AssistantService.clearFinished(ctx);
+    }
+
+    /**
+     * Notification Stop: cancel the HTTP/tool loop at once (native flag) and also queue the
+     * event for the Rust side's usual path.
+     */
     public static void requestAssistantStop() {
+        try {
+            nativeAssistantStop();
+        } catch (UnsatisfiedLinkError e) {
+            Log.w(TAG, "nativeAssistantStop not ready", e);
+        }
         try {
             JSONObject event = new JSONObject();
             event.put("kind", "assistant_stop");
             post(event);
         } catch (JSONException e) {
             Log.e(TAG, "assistant_stop", e);
+        }
+    }
+
+    public static void requestAssistantApproval(long id, boolean allow) {
+        try {
+            nativeAssistantApproval(id, allow);
+        } catch (UnsatisfiedLinkError e) {
+            Log.w(TAG, "nativeAssistantApproval not ready", e);
+        }
+        try {
+            JSONObject event = new JSONObject();
+            event.put("kind", "assistant_approval");
+            event.put("id", id);
+            event.put("allow", allow);
+            post(event);
+        } catch (JSONException e) {
+            Log.e(TAG, "assistant_approval", e);
         }
     }
 }

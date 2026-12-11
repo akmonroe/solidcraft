@@ -529,6 +529,7 @@ impl Shell {
     ) -> Result<Shell, Box<dyn std::error::Error + Send + Sync>> {
         solidcraft_engine::crash::phase("app setup");
         java::set_wake(&cc.egui_ctx);
+        crate::assistant::clear_stale_finished();
         solidcraft_ui_egui::install_logic_input_guard(&cc.egui_ctx);
         solidcraft_ui_egui::fonts::setup_bundled_fonts(&cc.egui_ctx);
         solidcraft_ui_egui::fonts::load_system_fonts_in_background(&cc.egui_ctx);
@@ -774,6 +775,16 @@ impl Shell {
                 Some("assistant_stop") => {
                     log::info!("Android: assistant stop from notification");
                     solidcraft_ui_egui::agent_chat::cancel(&mut self.solve);
+                    crate::assistant::finish_forced(false, "Assistant cancelled.");
+                    self.assistant_was_busy = false;
+                    self.assistant_idle_since = None;
+                }
+                Some("assistant_approval") => {
+                    let id = event.get("id").and_then(serde_json::Value::as_u64).unwrap_or(0);
+                    let allow = event.get("allow").and_then(serde_json::Value::as_bool).unwrap_or(false);
+                    log::info!("Android: assistant approval id={id} allow={allow}");
+                    solidcraft_ui_egui::agent_chat::approve(&mut self.solve, id, allow);
+                    crate::assistant::clear_approval_notice();
                 }
                 _ => {}
             }
@@ -938,8 +949,26 @@ impl eframe::App for Shell {
         } else if self.pending_resume.is_some() {
             ctx.request_repaint();
         }
+        // Notification Stop / Allow / Deny: apply even when raw_input_hook did not run yet.
+        let stop_now = crate::assistant::take_stop_requested();
+        if stop_now {
+            log::info!("Android: assistant stop (native flag)");
+            solidcraft_ui_egui::agent_chat::cancel(&mut self.solve);
+        }
+        if let Some((id, allow)) = crate::assistant::take_approval() {
+            log::info!("Android: assistant approval id={id} allow={allow} (native)");
+            solidcraft_ui_egui::agent_chat::approve(&mut self.solve, id, allow);
+            crate::assistant::clear_approval_notice();
+        }
         self.solve.logic(ctx);
-        self.assistant_fgs_tick();
+        if stop_now {
+            // Tear down the FGS after logic so a still-Busy tick cannot re-promote it.
+            crate::assistant::finish_forced(false, "Assistant cancelled.");
+            self.assistant_was_busy = false;
+            self.assistant_idle_since = None;
+        } else {
+            self.assistant_fgs_tick();
+        }
         if self.restoring && self.solve.file_load.idle() {
             self.restoring = false;
             if let Some(dir) = &self.solve.reopen_guard_dir {
@@ -1092,6 +1121,9 @@ fn assistant_step(app: &SolveApp) -> String {
 
 fn assistant_finish_summary(app: &SolveApp, ok: bool) -> String {
     use solidcraft_ui_egui::agent_chat::Item;
+    if app.agent_chat.is_stopped() {
+        return "Assistant cancelled.".into();
+    }
     if !ok {
         for item in app.agent_chat.items.iter().rev() {
             if let Item::Agent { text, thought: false, .. } = item
@@ -1112,11 +1144,26 @@ fn assistant_finish_summary(app: &SolveApp, ok: bool) -> String {
     "Tap to open the chat.".into()
 }
 
+fn pending_approval(app: &SolveApp) -> Option<(u64, String)> {
+    use solidcraft_ui_egui::agent_chat::Item;
+    for item in app.agent_chat.items.iter().rev() {
+        if let Item::Approval { id, title, answer: None, .. } = item {
+            return Some((*id, title.clone()));
+        }
+    }
+    None
+}
+
 impl Shell {
     /// Promote / update / stop the assistant foreground service from the chat's busy state.
     fn assistant_fgs_tick(&mut self) {
         let busy = assistant_busy(&self.solve);
         let now = Instant::now();
+        if let Some((id, title)) = pending_approval(&self.solve) {
+            crate::assistant::notify_approval(id, &title);
+        } else {
+            crate::assistant::clear_approval_notice();
+        }
         if busy {
             self.assistant_idle_since = None;
             if self.assistant_busy_since.is_none() {
@@ -1132,7 +1179,8 @@ impl Shell {
             return;
         }
         self.assistant_busy_since = None;
-        // Debounce: a late Ready must not tear down the FGS while the worker is still mid-turn.
+        // Debounce Ready flickers; Stop finishes immediately once the turn is idle.
+        let stopped = self.solve.agent_chat.is_stopped();
         let idle_for = match self.assistant_idle_since {
             Some(since) => now.saturating_duration_since(since),
             None => {
@@ -1140,8 +1188,9 @@ impl Shell {
                 Duration::ZERO
             }
         };
-        if self.assistant_was_busy && idle_for >= Duration::from_secs(2) {
-            let ok = self.solve.agent_chat.state() != solidcraft_ui_egui::agent_chat::State::Failed;
+        let ready_to_finish = self.assistant_was_busy && (stopped || idle_for >= Duration::from_millis(400));
+        if ready_to_finish {
+            let ok = !stopped && self.solve.agent_chat.state() != solidcraft_ui_egui::agent_chat::State::Failed;
             let summary = assistant_finish_summary(&self.solve, ok);
             crate::assistant::finish(ok, &summary);
             self.assistant_was_busy = false;

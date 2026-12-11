@@ -301,6 +301,9 @@ SolidCraft changes:
   - `MainEvent::Destroy` ends the event loop (the application sees `LoopExiting`). The
     Activity's `onDestroy` waits on the Java main thread until `android_main` returns, and winit
     0.30 only logged the event, so the loop ran on and the app stopped responding.
+  - While Paused/Stopped (`!running`), looper wakes that carry `UserEvent`s are still processed
+    (and the poll timeout is zero when any are queued). Stock winit ignored those wakes, so
+    `UserEvent::RunLogicNow` from the assistant foreground service never ran until Resume.
   - `ModifiersChanged` is sent when a key or motion event's meta state names other modifier keys
     than the last one did. winit 0.30 sent none on Android, so Ctrl and Shift never reached
     applications from a hardware keyboard.
