@@ -144,6 +144,16 @@ pub fn run(app: AndroidApp) {
         stencil_buffer: 0,
         multisampling: 1,
         wgpu_options: wgpu_options(backends(&start.record.tried)),
+        // Assistant tool waits + HTTP rounds wake a logic pass even after Suspended drops the window.
+        event_loop_ready: Some(Box::new(|proxy| {
+            let proxy = proxy.clone();
+            crate::assistant::set_logic_wake(move || {
+                let _ = proxy.send_event(eframe::UserEvent::RunLogicNow {
+                    viewport_id: egui::ViewportId::ROOT,
+                });
+            });
+            solidcraft_ui_egui::agent_chat::set_extra_wake(crate::assistant::wake_logic);
+        })),
         ..Default::default()
     };
     let tried = start.record.tried.clone();
@@ -491,6 +501,11 @@ struct Shell {
     first_start: bool,
     /// The app is in the background (saved for it, no frame since): the crash journal knows.
     away: bool,
+    /// Last known assistant busy flag, for starting / stopping the foreground service.
+    assistant_was_busy: bool,
+    /// When the assistant last looked busy (debounce FGS stop on brief Ready flickers).
+    assistant_busy_since: Option<Instant>,
+    assistant_idle_since: Option<Instant>,
     /// Unsaved designs from the run before are still opening (`resume::RESTORING`).
     restoring: bool,
     /// Crash summaries from the previous run; reopen/restore waits until the viewport pipeline
@@ -514,6 +529,7 @@ impl Shell {
     ) -> Result<Shell, Box<dyn std::error::Error + Send + Sync>> {
         solidcraft_engine::crash::phase("app setup");
         java::set_wake(&cc.egui_ctx);
+        crate::assistant::clear_stale_finished();
         solidcraft_ui_egui::install_logic_input_guard(&cc.egui_ctx);
         solidcraft_ui_egui::fonts::setup_bundled_fonts(&cc.egui_ctx);
         solidcraft_ui_egui::fonts::load_system_fonts_in_background(&cc.egui_ctx);
@@ -557,6 +573,9 @@ impl Shell {
             prefs_checked: Instant::now(),
             first_start: stored.is_none(),
             away: false,
+            assistant_was_busy: false,
+            assistant_busy_since: None,
+            assistant_idle_since: None,
             restoring: false,
             pending_resume: Some(crashed),
             startup_frames: 0,
@@ -753,6 +772,20 @@ impl Shell {
                         self.docs.borrow_mut().opened(text("uri"), text("name"), writable);
                     }
                 }
+                Some("assistant_stop") => {
+                    log::info!("Android: assistant stop from notification");
+                    solidcraft_ui_egui::agent_chat::cancel(&mut self.solve);
+                    crate::assistant::finish_forced(false, "Assistant cancelled.");
+                    self.assistant_was_busy = false;
+                    self.assistant_idle_since = None;
+                }
+                Some("assistant_approval") => {
+                    let id = event.get("id").and_then(serde_json::Value::as_u64).unwrap_or(0);
+                    let allow = event.get("allow").and_then(serde_json::Value::as_bool).unwrap_or(false);
+                    log::info!("Android: assistant approval id={id} allow={allow}");
+                    solidcraft_ui_egui::agent_chat::approve(&mut self.solve, id, allow);
+                    crate::assistant::clear_approval_notice();
+                }
                 _ => {}
             }
         }
@@ -896,10 +929,8 @@ fn gpu_setup(app: &mut SolveApp, rs: &eframe::egui_wgpu::RenderState, saved: Opt
 
 impl eframe::App for Shell {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // eframe runs no frame without the window: this is the app back from the background.
-        if std::mem::take(&mut self.away) {
-            solidcraft_engine::crash::background(false);
-        }
+        // `away` clears in `ui` (only runs with a window). Background `RunLogicNow` must not
+        // pretend the app is in the foreground for the crash journal.
         self.solve.session.crash_journal = solidcraft_engine::crash::enabled();
         // Start the viewport pipeline worker before reopen/restore so the first frames stay
         // responsive (avoids a long ANR on first tap while SwiftShader compiles shaders).
@@ -918,7 +949,26 @@ impl eframe::App for Shell {
         } else if self.pending_resume.is_some() {
             ctx.request_repaint();
         }
+        // Notification Stop / Allow / Deny: apply even when raw_input_hook did not run yet.
+        let stop_now = crate::assistant::take_stop_requested();
+        if stop_now {
+            log::info!("Android: assistant stop (native flag)");
+            solidcraft_ui_egui::agent_chat::cancel(&mut self.solve);
+        }
+        if let Some((id, allow)) = crate::assistant::take_approval() {
+            log::info!("Android: assistant approval id={id} allow={allow} (native)");
+            solidcraft_ui_egui::agent_chat::approve(&mut self.solve, id, allow);
+            crate::assistant::clear_approval_notice();
+        }
         self.solve.logic(ctx);
+        if stop_now {
+            // Tear down the FGS after logic so a still-Busy tick cannot re-promote it.
+            crate::assistant::finish_forced(false, "Assistant cancelled.");
+            self.assistant_was_busy = false;
+            self.assistant_idle_since = None;
+        } else {
+            self.assistant_fgs_tick();
+        }
         if self.restoring && self.solve.file_load.idle() {
             self.restoring = false;
             if let Some(dir) = &self.solve.reopen_guard_dir {
@@ -969,6 +1019,11 @@ impl eframe::App for Shell {
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        // A paint pass means the window is back: leave the background journal state.
+        if std::mem::take(&mut self.away) {
+            crate::assistant::set_away(false);
+            solidcraft_engine::crash::background(false);
+        }
         self.on_first_start(&ctx);
         self.follow_window_size(&ctx);
         self.paint_outside_content(ui);
@@ -1009,11 +1064,22 @@ impl eframe::App for Shell {
         // Android ends apps in the background without notice: that is no crash to report.
         solidcraft_engine::crash::background(true);
         self.away = true;
+        crate::assistant::set_away(true);
+        // Headless captures must not need a visible surface while Suspended.
+        solidcraft_ui_egui::gpu::install_cpu_picture_renderer();
+        let busy = assistant_busy(&self.solve);
+        if self.assistant_was_busy || busy {
+            crate::assistant::start_working(&assistant_step(&self.solve));
+            crate::assistant::wake_logic();
+        }
         log::info!("Android: state saved for the background ({} thread-local keys in use)", crate::tls_keys::in_use());
         log::logger().flush();
     }
 
     fn on_exit(&mut self) {
+        if crate::assistant::fgs_up() {
+            crate::assistant::finish(false, "SolidCraft closed while the assistant was working.");
+        }
         let app = &mut self.solve;
         solidcraft_ui_egui::save_job::tick(app, true);
         if !solidcraft_engine::capture::close(Duration::from_secs(3)) {
@@ -1025,5 +1091,110 @@ impl eframe::App for Shell {
         solidcraft_ui_egui::render_workspace::close(app);
         solidcraft_ui_egui::open_elsewhere::close(app);
         solidcraft_engine::crash::end_session();
+    }
+}
+
+fn assistant_busy(app: &SolveApp) -> bool {
+    matches!(
+        app.agent_chat.state(),
+        solidcraft_ui_egui::agent_chat::State::Busy | solidcraft_ui_egui::agent_chat::State::Starting
+    )
+}
+
+fn assistant_step(app: &SolveApp) -> String {
+    use solidcraft_ui_egui::agent_chat::Item;
+    for item in app.agent_chat.items.iter().rev() {
+        if let Item::Tool { title, kind, status, .. } = item {
+            let done = matches!(
+                status,
+                Some(solidcraft_ui_egui::agent_chat::backend::ToolStatus::Completed)
+                    | Some(solidcraft_ui_egui::agent_chat::backend::ToolStatus::Failed)
+            );
+            if !done {
+                let label = if title.is_empty() { kind.as_str() } else { title.as_str() };
+                return format!("Running {label}…");
+            }
+        }
+    }
+    "Running tools…".into()
+}
+
+fn assistant_finish_summary(app: &SolveApp, ok: bool) -> String {
+    use solidcraft_ui_egui::agent_chat::Item;
+    if app.agent_chat.is_stopped() {
+        return "Assistant cancelled.".into();
+    }
+    if !ok {
+        for item in app.agent_chat.items.iter().rev() {
+            if let Item::Agent { text, thought: false, .. } = item
+                && !text.trim().is_empty()
+            {
+                return text.lines().next().unwrap_or(text).trim().to_string();
+            }
+        }
+        return "The assistant run failed.".into();
+    }
+    for item in app.agent_chat.items.iter().rev() {
+        if let Item::Agent { text, thought: false, .. } = item
+            && !text.trim().is_empty()
+        {
+            return text.lines().next().unwrap_or(text).trim().to_string();
+        }
+    }
+    "Tap to open the chat.".into()
+}
+
+fn pending_approval(app: &SolveApp) -> Option<(u64, String)> {
+    use solidcraft_ui_egui::agent_chat::Item;
+    for item in app.agent_chat.items.iter().rev() {
+        if let Item::Approval { id, title, answer: None, .. } = item {
+            return Some((*id, title.clone()));
+        }
+    }
+    None
+}
+
+impl Shell {
+    /// Promote / update / stop the assistant foreground service from the chat's busy state.
+    fn assistant_fgs_tick(&mut self) {
+        let busy = assistant_busy(&self.solve);
+        let now = Instant::now();
+        if let Some((id, title)) = pending_approval(&self.solve) {
+            crate::assistant::notify_approval(id, &title);
+        } else {
+            crate::assistant::clear_approval_notice();
+        }
+        if busy {
+            self.assistant_idle_since = None;
+            if self.assistant_busy_since.is_none() {
+                self.assistant_busy_since = Some(now);
+            }
+            let step = assistant_step(&self.solve);
+            if !self.assistant_was_busy {
+                crate::assistant::start_working(&step);
+            } else {
+                crate::assistant::update_progress(&step);
+            }
+            self.assistant_was_busy = true;
+            return;
+        }
+        self.assistant_busy_since = None;
+        // Debounce Ready flickers; Stop finishes immediately once the turn is idle.
+        let stopped = self.solve.agent_chat.is_stopped();
+        let idle_for = match self.assistant_idle_since {
+            Some(since) => now.saturating_duration_since(since),
+            None => {
+                self.assistant_idle_since = Some(now);
+                Duration::ZERO
+            }
+        };
+        let ready_to_finish = self.assistant_was_busy && (stopped || idle_for >= Duration::from_millis(400));
+        if ready_to_finish {
+            let ok = !stopped && self.solve.agent_chat.state() != solidcraft_ui_egui::agent_chat::State::Failed;
+            let summary = assistant_finish_summary(&self.solve, ok);
+            crate::assistant::finish(ok, &summary);
+            self.assistant_was_busy = false;
+            self.assistant_idle_since = None;
+        }
     }
 }

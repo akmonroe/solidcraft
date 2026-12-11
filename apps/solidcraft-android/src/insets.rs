@@ -29,12 +29,19 @@ const MAX_KEYBOARD_SHARE: f32 = 0.6;
 impl Insets {
     /// The safe area in points for a window `height_px` pixels tall at `pixels_per_point`. A
     /// reading that is not a usable number counts as 0; the keyboard covers at most
-    /// [`MAX_KEYBOARD_SHARE`] of the window.
+    /// [`MAX_KEYBOARD_SHARE`] of the window when the height is known. When it is not yet known
+    /// (a first frame before the surface size arrives), the keyboard height is still honoured so
+    /// the prompt is not left under the IME for that frame.
     pub fn safe_area(&self, pixels_per_point: f32, height_px: f32) -> egui::SafeAreaInsets {
         let usable = |v: f32| if v.is_finite() && v > 0.0 { v } else { 0.0 };
         let scale = if pixels_per_point.is_finite() && pixels_per_point > 0.0 { pixels_per_point } else { 1.0 };
-        let cap = if height_px.is_finite() && height_px > 0.0 { height_px * MAX_KEYBOARD_SHARE } else { 0.0 };
-        let bottom = usable(self.bottom).max(usable(self.keyboard).min(cap));
+        let keyboard = usable(self.keyboard);
+        let bars = usable(self.bottom);
+        let bottom = if height_px.is_finite() && height_px > 0.0 {
+            bars.max(keyboard.min(height_px * MAX_KEYBOARD_SHARE))
+        } else {
+            bars.max(keyboard)
+        };
         egui::SafeAreaInsets(egui::epaint::MarginF32 {
             left: usable(self.left) / scale,
             right: usable(self.right) / scale,
@@ -71,5 +78,12 @@ mod tests {
         assert_eq!(area.bottom, 600.0, "at most 60% of the window, at a scale of 1 for an unusable one");
         let partial: Insets = serde_json::from_str(r#"{"top":10}"#).unwrap();
         assert_eq!(partial, Insets { top: 10.0, ..Insets::default() });
+    }
+
+    #[test]
+    fn unknown_window_height_still_honours_the_keyboard() {
+        let insets = Insets { bottom: 72.0, keyboard: 600.0, ..Insets::default() };
+        assert_eq!(insets.safe_area(2.0, 0.0).0.bottom, 300.0);
+        assert_eq!(insets.safe_area(2.0, f32::NAN).0.bottom, 300.0);
     }
 }

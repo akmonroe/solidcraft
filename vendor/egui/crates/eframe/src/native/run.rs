@@ -415,7 +415,13 @@ impl<T: WinitApp> ApplicationHandler<UserEvent> for WinitAppWrapper<T> {
                         self.handle_event_result(event_loop, event_result);
                         Ok(EventResult::Wait)
                     } else {
-                        Ok(EventResult::Wait)
+                        // No window (Android Suspended): still run App::logic so the assistant
+                        // can finish HTTP + tool calls under a foreground service.
+                        log::trace!(
+                            "UserEvent::RunLogicNow without window for {viewport_id:?}"
+                        );
+                        self.winit_app
+                            .run_logic_without_window(event_loop, viewport_id)
                     }
                 }
                 #[cfg(feature = "accesskit")]

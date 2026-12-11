@@ -96,7 +96,10 @@ SolidCraft changes to egui and eframe:
   native hooks), and `UserEvent::RunLogicNow { viewport_id }` runs that viewport's logic-only pass at
   once. The control channel (#743) serves a request with it without waiting for the compositor's
   next frame: on Wayland a window that gets no frames (off-screen, on another workspace) otherwise
-  stalled each request for up to a second. Normal redraws still paint.
+  stalled each request for up to a second. Normal redraws still paint. On Android, after
+  `Suspended` drops the window, `RunLogicNow` still runs `App::logic` via
+  `WinitApp::run_logic_without_window` so the in-app assistant can finish under a foreground
+  service.
 - `crates/egui/src/viewport.rs`, `crates/egui-winit/src/lib.rs`, `winit/src/platform/macos.rs`,
   `winit/src/platform_impl/macos/window_delegate.rs`: `ViewportCommand::TitlebarButtonsHidden(bool)`
   hides or shows the traffic lights of an open macOS window (winit's `with_titlebar_buttons_hidden`
@@ -298,6 +301,9 @@ SolidCraft changes:
   - `MainEvent::Destroy` ends the event loop (the application sees `LoopExiting`). The
     Activity's `onDestroy` waits on the Java main thread until `android_main` returns, and winit
     0.30 only logged the event, so the loop ran on and the app stopped responding.
+  - While Paused/Stopped (`!running`), looper wakes that carry `UserEvent`s are still processed
+    (and the poll timeout is zero when any are queued). Stock winit ignored those wakes, so
+    `UserEvent::RunLogicNow` from the assistant foreground service never ran until Resume.
   - `ModifiersChanged` is sent when a key or motion event's meta state names other modifier keys
     than the last one did. winit 0.30 sent none on Android, so Ctrl and Shift never reached
     applications from a hardware keyboard.

@@ -1,16 +1,21 @@
 package io.tangencylabs.solidcraft;
 
+import android.Manifest;
 import android.app.NativeActivity;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.ContentResolver;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.database.Cursor;
 import android.graphics.Color;
+import android.graphics.Rect;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.Process;
 import android.provider.DocumentsContract;
 import android.provider.OpenableColumns;
@@ -20,8 +25,10 @@ import android.util.Log;
 import android.view.KeyEvent;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.ViewTreeObserver;
 import android.view.Window;
 import android.view.WindowInsets;
+import android.view.WindowInsetsAnimation;
 import android.view.WindowInsetsController;
 import android.view.WindowManager;
 import android.view.inputmethod.BaseInputConnection;
@@ -33,6 +40,7 @@ import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.util.List;
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -60,19 +68,61 @@ public final class SolidCraftActivity extends NativeActivity {
     /** Rust's (src/java.rs): asks the app for a frame, so a queued event is read at once. */
     private static native void nativeWake();
 
+    /** Cancel the in-flight assistant turn immediately (sets a flag + wakes logic). */
+    private static native void nativeAssistantStop();
+
+    /** Allow (`allow=true`) or deny a held approval by id. */
+    private static native void nativeAssistantApproval(long id, boolean allow);
+
+    /**
+     * Periodic poke from {@link AssistantService} while a turn runs in the background: runs a
+     * logic pass even when the window is gone after Suspended.
+     */
+    public static void pulseAssistantLogic() {
+        wake();
+    }
+
     private static final Object LOCK = new Object();
     /** The events not yet taken; guarded by {@link #LOCK}. */
     private static JSONArray events = new JSONArray();
     /** At most this many events wait; a flood beyond it is dropped. */
     private static final int MAX_EVENTS = 4096;
 
+    private static final int REQ_POST_NOTIFICATIONS = 5806;
+
     /** The running Activity, for the Rust side's calls; null once it is destroyed. */
     private static volatile SolidCraftActivity current;
     /** The application, for document copies that outlive an Activity. */
     private static volatile Context application;
+    /** True after we have asked for POST_NOTIFICATIONS once this process. */
+    private static volatile boolean askedNotifications;
 
     private TextInput input;
     private boolean keyboardWanted;
+    /** Last keyboard height posted (px). */
+    private int lastKeyboardPx = -1;
+    /**
+     * True once this show cycle has received a non-zero IME height (from WindowInsets or the
+     * visible-frame fallback). Used so a late zero inset does not clear a fallback height before
+     * the IME appears, while a real user dismiss after the keyboard was up still posts 0.
+     */
+    private boolean sawKeyboardThisShow;
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    /** While the soft keyboard is wanted, keep reading root insets until the IME height arrives. */
+    private final Runnable insetPoll = new Runnable() {
+        @Override
+        public void run() {
+            if (!keyboardWanted || current != SolidCraftActivity.this) {
+                return;
+            }
+            publishRootInsets();
+            if (lastKeyboardPx <= 0) {
+                mainHandler.postDelayed(this, 50);
+            }
+        }
+    };
+    private final ViewTreeObserver.OnGlobalLayoutListener layoutInsetCheck =
+            this::publishVisibleFrameFallback;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -84,12 +134,19 @@ public final class SolidCraftActivity extends NativeActivity {
         drawEdgeToEdge();
         input = new TextInput(this);
         addContentView(input, new ViewGroup.LayoutParams(1, 1));
+        // NativeActivity's surface can swallow inset dispatch on some OEMs (Galaxy). Listen on
+        // the decor, the content root and the text view, and also on IME animation progress, so
+        // the keyboard height reaches egui and the assistant prompt sits above it.
         View decor = getWindow().getDecorView();
-        decor.setOnApplyWindowInsetsListener((view, insets) -> {
-            postInsets(insets);
-            return view.onApplyWindowInsets(insets);
-        });
+        listenForInsets(decor);
+        View content = findViewById(android.R.id.content);
+        if (content != null) {
+            listenForInsets(content);
+        }
+        listenForInsets(input);
+        decor.getViewTreeObserver().addOnGlobalLayoutListener(layoutInsetCheck);
         decor.requestApplyInsets();
+        publishRootInsets();
         // Brought back after Android ended the process, or from Recents, the Activity is handed
         // the intent it was first started with again: a document it opened then is open already
         // (the app reopens what was open), and must not open twice.
@@ -99,6 +156,67 @@ public final class SolidCraftActivity extends NativeActivity {
         if (!again) {
             opened(intent);
         }
+    }
+
+    /**
+     * WindowInsets for system bars, cutout and the IME, including animation frames while the
+     * keyboard is sliding. Returning the insets unchanged keeps NativeActivity's surface layout.
+     */
+    private void listenForInsets(View view) {
+        view.setOnApplyWindowInsetsListener((v, insets) -> {
+            postInsets(insets);
+            return v.onApplyWindowInsets(insets);
+        });
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            view.setWindowInsetsAnimationCallback(new WindowInsetsAnimation.Callback(
+                    WindowInsetsAnimation.Callback.DISPATCH_MODE_CONTINUE_ON_SUBTREE) {
+                @Override
+                public WindowInsets onProgress(WindowInsets insets,
+                        List<WindowInsetsAnimation> runningAnimations) {
+                    postInsets(insets);
+                    return insets;
+                }
+
+                @Override
+                public void onEnd(WindowInsetsAnimation animation) {
+                    publishRootInsets();
+                }
+            });
+        }
+    }
+
+    /** Read the decor's current root insets and post them (or a visible-frame fallback). */
+    private void publishRootInsets() {
+        View decor = getWindow().getDecorView();
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            WindowInsets root = decor.getRootWindowInsets();
+            if (root != null) {
+                postInsets(root);
+                return;
+            }
+        }
+        publishVisibleFrameFallback();
+    }
+
+    /**
+     * When WindowInsets have not yet reported an IME height (seen on some Galaxy builds with
+     * {@code ADJUST_NOTHING}), fall back to the visible display frame so the layout still lifts.
+     */
+    private void publishVisibleFrameFallback() {
+        if (!keyboardWanted || lastKeyboardPx > 0) {
+            return;
+        }
+        int keyboard = visibleFrameKeyboardPx();
+        if (keyboard <= 0) {
+            return;
+        }
+        View decor = getWindow().getDecorView();
+        Rect visible = new Rect();
+        decor.getWindowVisibleDisplayFrame(visible);
+        int left = Math.max(0, visible.left);
+        int top = Math.max(0, visible.top);
+        int right = Math.max(0, decor.getWidth() - visible.right);
+        postInsetValues(left, top, right, 0, keyboard);
     }
 
     /**
@@ -174,7 +292,25 @@ public final class SolidCraftActivity extends NativeActivity {
             top = bars.top;
             right = bars.right;
             bottom = bars.bottom;
-            keyboard = insets.isVisible(WindowInsets.Type.ime()) ? ime.bottom : 0;
+            boolean imeVisible = insets.isVisible(WindowInsets.Type.ime());
+            if (imeVisible || ime.bottom > 0) {
+                keyboard = Math.max(0, ime.bottom);
+            } else if (keyboardWanted) {
+                // NativeActivity on some Galaxy builds misses Type.ime() while Gboard is up.
+                // Prefer a visible-frame height; if we already posted one and the frame still
+                // looks open, hold it so a spurious zero inset does not drop the prompt under
+                // the keyboard. A frame that has grown back means the user dismissed the IME.
+                int frame = visibleFrameKeyboardPx();
+                if (frame > 0) {
+                    keyboard = frame;
+                } else if (lastKeyboardPx > 0 && sawKeyboardThisShow) {
+                    keyboard = 0;
+                } else {
+                    keyboard = Math.max(0, lastKeyboardPx);
+                }
+            } else {
+                keyboard = 0;
+            }
         } else {
             left = insets.getSystemWindowInsetLeft();
             top = insets.getSystemWindowInsetTop();
@@ -182,6 +318,30 @@ public final class SolidCraftActivity extends NativeActivity {
             bottom = insets.getStableInsetBottom();
             int all = insets.getSystemWindowInsetBottom();
             keyboard = all > bottom ? all : 0;
+        }
+        postInsetValues(left, top, right, bottom, keyboard);
+    }
+
+    /** Soft-keyboard height from the visible display frame, or 0 when it does not shrink. */
+    private int visibleFrameKeyboardPx() {
+        View decor = getWindow().getDecorView();
+        int height = decor.getHeight();
+        if (height <= 0) {
+            return 0;
+        }
+        Rect visible = new Rect();
+        decor.getWindowVisibleDisplayFrame(visible);
+        return Math.max(0, height - visible.bottom);
+    }
+
+    private void postInsetValues(int left, int top, int right, int bottom, int keyboard) {
+        if (keyboard < 0) {
+            keyboard = 0;
+        }
+        lastKeyboardPx = keyboard;
+        if (keyboard > 0) {
+            sawKeyboardThisShow = true;
+            mainHandler.removeCallbacks(insetPoll);
         }
         try {
             JSONObject event = new JSONObject();
@@ -279,12 +439,20 @@ public final class SolidCraftActivity extends NativeActivity {
 
     @Override
     protected void onDestroy() {
+        mainHandler.removeCallbacks(insetPoll);
+        View decor = getWindow() != null ? getWindow().getDecorView() : null;
+        if (decor != null) {
+            decor.getViewTreeObserver().removeOnGlobalLayoutListener(layoutInsetCheck);
+        }
         current = null;
         super.onDestroy();
         // The library's event loop cannot start again in this process: a new Activity starts in a
         // new one. android_main has returned by now (its state is saved), and normally the
-        // process has already ended with it.
-        Process.killProcess(Process.myPid());
+        // process has already ended with it. Keep the process only while the assistant foreground
+        // service is still finishing a turn (window gone / Suspended path); otherwise end it.
+        if (!AssistantService.isActive()) {
+            Process.killProcess(Process.myPid());
+        }
     }
 
     // ---- The event queue ------------------------------------------------------------------------
@@ -338,14 +506,31 @@ public final class SolidCraftActivity extends NativeActivity {
         if (imm == null || input == null) {
             return;
         }
+        View decor = getWindow().getDecorView();
         if (show) {
+            sawKeyboardThisShow = false;
+            lastKeyboardPx = -1;
             input.composing = false;
             input.requestFocus();
             imm.restartInput(input);
-            imm.showSoftInput(input, 0);
+            imm.showSoftInput(input, InputMethodManager.SHOW_IMPLICIT);
+            // Ask for a fresh inset pass after the IME starts; poll until a height arrives so a
+            // Galaxy NativeActivity that delays Type.ime() still lifts the assistant prompt.
+            decor.requestApplyInsets();
+            input.post(() -> {
+                publishRootInsets();
+                decor.requestApplyInsets();
+            });
+            mainHandler.removeCallbacks(insetPoll);
+            mainHandler.postDelayed(insetPoll, 32);
         } else {
+            mainHandler.removeCallbacks(insetPoll);
             imm.hideSoftInputFromWindow(input.getWindowToken(), 0);
             input.clearFocus();
+            sawKeyboardThisShow = false;
+            lastKeyboardPx = -1;
+            decor.requestApplyInsets();
+            input.post(this::publishRootInsets);
         }
     }
 
@@ -681,6 +866,117 @@ public final class SolidCraftActivity extends NativeActivity {
         SolidCraftActivity activity = current;
         if (activity != null) {
             activity.runOnUiThread(activity::finishAndRemoveTask);
+        }
+    }
+
+    // ---- Assistant foreground service -----------------------------------------------------------
+
+    /**
+     * Ask for POST_NOTIFICATIONS once (Android 13+). Denial does not block the foreground
+     * service or the agent loop; only the finished-notification may be silent.
+     */
+    public static void ensureNotificationPermission() {
+        if (Build.VERSION.SDK_INT < 33) {
+            return;
+        }
+        SolidCraftActivity activity = current;
+        if (activity == null || askedNotifications) {
+            return;
+        }
+        askedNotifications = true;
+        if (activity.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+                == PackageManager.PERMISSION_GRANTED) {
+            return;
+        }
+        activity.runOnUiThread(() -> activity.requestPermissions(
+                new String[] {Manifest.permission.POST_NOTIFICATIONS},
+                REQ_POST_NOTIFICATIONS));
+    }
+
+    /** Start or refresh the assistant foreground service (ongoing notification). */
+    public static void assistantWorking(String step) {
+        Context ctx = application;
+        if (ctx == null) {
+            return;
+        }
+        ensureNotificationPermission();
+        AssistantService.startWorking(ctx, step);
+    }
+
+    public static void assistantProgress(String step) {
+        Context ctx = application;
+        if (ctx == null) {
+            return;
+        }
+        AssistantService.updateProgress(ctx, step);
+    }
+
+    public static void assistantFinished(boolean ok, String summary) {
+        Context ctx = application;
+        if (ctx == null) {
+            return;
+        }
+        AssistantService.finish(ctx, ok, summary);
+    }
+
+    public static void assistantApprovalNeeded(long id, String title) {
+        Context ctx = application;
+        if (ctx == null) {
+            return;
+        }
+        ensureNotificationPermission();
+        AssistantService.approvalNeeded(ctx, id, title);
+    }
+
+    public static void assistantClearApproval() {
+        Context ctx = application;
+        if (ctx == null) {
+            return;
+        }
+        AssistantService.clearApproval(ctx);
+    }
+
+    public static void assistantClearFinished() {
+        Context ctx = application;
+        if (ctx == null) {
+            return;
+        }
+        AssistantService.clearFinished(ctx);
+    }
+
+    /**
+     * Notification Stop: cancel the HTTP/tool loop at once (native flag) and also queue the
+     * event for the Rust side's usual path.
+     */
+    public static void requestAssistantStop() {
+        try {
+            nativeAssistantStop();
+        } catch (UnsatisfiedLinkError e) {
+            Log.w(TAG, "nativeAssistantStop not ready", e);
+        }
+        try {
+            JSONObject event = new JSONObject();
+            event.put("kind", "assistant_stop");
+            post(event);
+        } catch (JSONException e) {
+            Log.e(TAG, "assistant_stop", e);
+        }
+    }
+
+    public static void requestAssistantApproval(long id, boolean allow) {
+        try {
+            nativeAssistantApproval(id, allow);
+        } catch (UnsatisfiedLinkError e) {
+            Log.w(TAG, "nativeAssistantApproval not ready", e);
+        }
+        try {
+            JSONObject event = new JSONObject();
+            event.put("kind", "assistant_approval");
+            event.put("id", id);
+            event.put("allow", allow);
+            post(event);
+        } catch (JSONException e) {
+            Log.e(TAG, "assistant_approval", e);
         }
     }
 }

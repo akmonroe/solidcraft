@@ -804,8 +804,12 @@ impl<T: 'static> EventLoop<T> {
 
         self.pending_redraw |= self.redraw_flag.get_and_reset();
 
+        // SolidCraft: user events (e.g. `RunLogicNow` for the in-app assistant) must be
+        // drained even while Paused/Stopped (`!running`); otherwise the FGS wake sits forever
+        // and tool calls stall until the Activity resumes.
+        let has_user = self.user_events_receiver.has_incoming();
         timeout =
-            if self.running && (self.pending_redraw || self.user_events_receiver.has_incoming()) {
+            if has_user || (self.running && self.pending_redraw) {
                 // If we already have work to do then we don't want to block on the next poll
                 Some(Duration::ZERO)
             } else {
@@ -833,11 +837,12 @@ impl<T: 'static> EventLoop<T> {
                     //
                     // For now, user_events and redraw_requests are the only reasons to expect
                     // a wake up here so we can ignore the wake up if there are no events/requests.
-                    // We also ignore wake ups while suspended.
+                    // SolidCraft: still honour wakes that carry user events while Paused/Stopped
+                    // (no window) so the assistant FGS can run `RunLogicNow` / Stop / approvals.
+                    // Redraw-only wakes while not running stay ignored (nothing to paint).
                     self.pending_redraw |= self.redraw_flag.get_and_reset();
-                    if !self.running
-                        || (!self.pending_redraw && !self.user_events_receiver.has_incoming())
-                    {
+                    let has_user = self.user_events_receiver.has_incoming();
+                    if !has_user && (!self.running || !self.pending_redraw) {
                         return;
                     }
                 },

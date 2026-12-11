@@ -1514,6 +1514,7 @@ fn composer(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, state: St
                         })
                         .inner;
                     solidcraft_ui_registry::publish_rect("agent_chat:input", r.rect);
+                    solidcraft_ui_registry::publish_handle("agent_chat:input", r.rect.center());
                     chat.report.focus.push(r.clone());
                     // macOS shows a window's cursors only while it is the active window: over the text box of a
                     // chat window that isn't, the pointer stays an arrow. Coming from the main window, the chat
@@ -1581,6 +1582,7 @@ fn composer(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, state: St
                 }
             });
             solidcraft_ui_registry::publish_rect("agent_chat:composer_box", boxed.response.rect);
+            solidcraft_ui_registry::publish_handle("agent_chat:composer_box", boxed.response.rect.center());
             ui.allocate_ui_with_layout(
                 vec2(ui.available_width().max(0.0), Tokens::get().control_height),
                 Layout::left_to_right(Align::Center).with_main_wrap(true),

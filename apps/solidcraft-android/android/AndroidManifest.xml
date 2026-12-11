@@ -78,5 +78,12 @@
                 <data android:mimeType="application/sla" />
             </intent-filter>
         </activity>
+
+        <!-- Keeps the in-app assistant agent loop alive while the Activity is backgrounded
+             (HTTP + tool calls). dataSync: network + local model work; sideloaded, not Play. -->
+        <service
+            android:name=".AssistantService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
     </application>
 </manifest>
