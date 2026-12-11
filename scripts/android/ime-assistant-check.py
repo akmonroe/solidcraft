@@ -65,25 +65,34 @@ def main() -> int:
         time.sleep(1.0)
     flow.settle(1.0)
     flow.shot("new-design")
-    flow.control.call("ui.agent_chat", {"features": True, "toolbar_button": True})
+    flow.control.call("ui.agent_chat", {"features": True, "toolbar_button": True, "open": True})
     flow.settle(0.5)
 
     # Phone layout: open the Assistant drawer via its edge button (control `open` alone
-    # does not reveal the phone drawer).
+    # does not reveal the phone drawer). Tablet: the docked/panel open from control is enough.
     handles = flow.control.handles()
-    if "agent_chat:composer_box" not in handles:
+    phone = flow.inspect().get("phone")
+    if phone and "agent_chat:composer_box" not in handles and "agent_chat:send" not in handles:
         for _ in range(4):
             if "phone:assistant" not in flow.control.handles():
                 break
             flow.tap_handle("phone:assistant", pause=1.5)
             flow.settle(1.0)
             phone = flow.inspect().get("phone") or {}
-            if phone.get("drawer") == "assistant" or "agent_chat:composer_box" in flow.control.handles():
+            if phone.get("drawer") == "assistant" or "agent_chat:send" in flow.control.handles():
                 break
+        handles = flow.control.handles()
+    elif not phone:
+        for name in ("titlebar:assistant", "appbar:assistant", "toolbar:agent_chat"):
+            if name in handles:
+                flow.tap_handle(name, pause=1.5)
+                break
+        flow.settle(1.0)
         handles = flow.control.handles()
     flow.shot("assistant-open")
     phone = flow.inspect().get("phone") or {}
-    flow.check("assistant drawer open", phone.get("drawer") == "assistant" or "agent_chat:composer_box" in handles, phone)
+    open_ok = ("agent_chat:send" in handles) or ("agent_chat:composer_box" in handles) or phone.get("drawer") == "assistant"
+    flow.check("assistant panel or drawer open", open_ok, phone or sorted(handles)[:30])
 
     composer = next((n for n in ("agent_chat:input", "agent_chat:composer_box") if n in handles), None)
     send = handles.get("agent_chat:send")
