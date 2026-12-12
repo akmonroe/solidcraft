@@ -208,7 +208,6 @@ pub trait ChatBackend {
     /// An endpoint's new reasoning effort (empty: send nothing), from the next request on.
     fn set_reasoning_effort(&mut self, _effort: &str) {}
     /// The endpoint's requested service tier, starting on the next turn.
-    #[cfg(not(target_arch = "wasm32"))]
     fn set_service_tier(&mut self, _tier: super::agents::ServiceTier) {}
     fn set_config_option(&mut self, _id: &str, _value: &str) {}
     /// Its process, for status and tests.
@@ -271,6 +270,26 @@ pub fn http_stream_fallback(http: HttpFn) -> HttpStreamFn {
     })
 }
 
+#[cfg(target_arch = "wasm32")]
+pub type WasmHttpFn = std::sync::Arc<dyn Fn(HttpRequest, std::sync::mpsc::Sender<Result<(u16, Vec<u8>), String>>) + Send + Sync>;
+#[cfg(target_arch = "wasm32")]
+pub type WasmStreamFn = std::sync::Arc<
+    dyn Fn(HttpRequest, std::sync::mpsc::Sender<Option<String>>, std::sync::mpsc::Sender<Result<HttpStreamResponse, String>>) + Send + Sync,
+>;
+
+#[cfg(target_arch = "wasm32")]
+static WASM_HTTP: std::sync::OnceLock<(WasmHttpFn, WasmStreamFn)> = std::sync::OnceLock::new();
+
+#[cfg(target_arch = "wasm32")]
+pub fn install_wasm_http(http: WasmHttpFn, stream: WasmStreamFn) {
+    let _ = WASM_HTTP.set((http, stream));
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn wasm_http() -> Option<&'static (WasmHttpFn, WasmStreamFn)> {
+    WASM_HTTP.get()
+}
+
 /// How long an SSE stream may wait for its first `data:` line before the request fails.
 pub const STREAM_FIRST_TOKEN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 /// How long an SSE stream may wait between consecutive lines before the request fails.
@@ -279,6 +298,7 @@ pub const STREAM_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_s
 /// Reads `text/event-stream` lines from `reader`, calling `on_line` for each. Stops when `on_line`
 /// returns false, the stream ends, or a timeout fires. Uses a scoped reader thread so the HTTP
 /// body may borrow the response (ureq) without needing `'static`.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn read_sse_lines<R: std::io::Read + Send>(reader: R, on_line: &mut dyn FnMut(&str) -> bool) -> Result<(), String> {
     use std::io::{BufRead, BufReader};
     use std::sync::mpsc;

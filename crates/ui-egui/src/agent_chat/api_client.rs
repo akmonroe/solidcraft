@@ -19,6 +19,7 @@ use super::MODEL_LIST_CAP;
 use super::acp::ModelInfo;
 use super::agents::{Protocol, ServiceTier};
 use super::backend::{ChatBackend, Event, HttpFn, HttpRequest, HttpStreamFn, PromptPart, StartContext, ToolStatus, Usage};
+#[cfg(not(target_arch = "wasm32"))]
 use super::process::{AgentProcess, FromAgent, ProcessHandle};
 use crate::ControlRequest;
 
@@ -984,6 +985,7 @@ pub struct ApiBackend {
     cmds: Option<Sender<Cmd>>,
     events: Receiver<Event>,
     cancel: Arc<AtomicBool>,
+    #[cfg(not(target_arch = "wasm32"))]
     mcp: Option<ProcessHandle>,
 }
 
@@ -994,7 +996,8 @@ impl ApiBackend {
         }
         // One stable session ID per chat for OpenCode Go's routing and prompt cache.
         let session_id = new_session_id();
-        // The same MCP server an ACP agent would get.
+        // The same MCP server an ACP agent would get (desktop only).
+        #[cfg(not(target_arch = "wasm32"))]
         let mcp = match &ctx.bridge {
             Some(b) => {
                 let argv = vec![b.cli.to_string_lossy().into_owned(), "mcp".into(), "--connect".into(), format!("127.0.0.1:{}", b.port)];
@@ -1002,6 +1005,7 @@ impl ApiBackend {
             }
             None => None,
         };
+        #[cfg(not(target_arch = "wasm32"))]
         let handle = mcp.as_ref().map(AgentProcess::handle);
         let (cmd_tx, cmd_rx) = channel::<Cmd>();
         let (ev_tx, events) = channel::<Event>();
@@ -1010,6 +1014,7 @@ impl ApiBackend {
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::from(ctx.wake);
         let tool_cwd = ctx.cwd;
         let tools_tx = ctx.tools;
+        #[cfg(not(target_arch = "wasm32"))]
         std::thread::spawn(move || {
             let mut w = Worker {
                 cfg,
@@ -1034,7 +1039,41 @@ impl ApiBackend {
             };
             w.run(cmd_rx);
         });
-        Ok(ApiBackend { cmds: Some(cmd_tx), events, cancel, mcp: handle })
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = ctx.bridge; // MCP is desktop-only
+            wasm_bindgen_futures::spawn_local(async move {
+                let mut w = Worker {
+                    cfg,
+                    mcp: None,
+                    tools_tx,
+                    tool_cwd,
+                    tool_shot: 0,
+                    next: 0,
+                    tools: Vec::new(),
+                    tool_names: Vec::new(),
+                    history: Vec::new(),
+                    note: super::acp::SYSTEM_NOTE.to_string(),
+                    session_id,
+                    gemini_sigs: Default::default(),
+                    events: ev_tx,
+                    wake,
+                    cancel: stop,
+                    no_reasoning: Default::default(),
+                    no_stream_options: Default::default(),
+                    no_cache_control: Default::default(),
+                    service_tier: ServiceTier::Default,
+                };
+                w.run_async(cmd_rx).await;
+            });
+        }
+        Ok(ApiBackend {
+            cmds: Some(cmd_tx),
+            events,
+            cancel,
+            #[cfg(not(target_arch = "wasm32"))]
+            mcp: handle,
+        })
     }
 }
 
@@ -1086,16 +1125,27 @@ impl ChatBackend for ApiBackend {
     fn answer_permission(&mut self, _key: u64, _option: Option<&str>) {}
     fn authenticate(&mut self, _method: &str) {}
     fn pid(&self) -> Option<u32> {
-        self.mcp.as_ref().and_then(ProcessHandle::pid)
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.mcp.as_ref().and_then(ProcessHandle::pid)
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            None
+        }
     }
     fn shutdown(&mut self, wait: bool) {
         self.cancel.store(true, Ordering::Relaxed);
         self.cmds = None;
+        #[cfg(not(target_arch = "wasm32"))]
         if let Some(h) = self.mcp.take() {
             h.shutdown(wait);
         }
+        #[cfg(target_arch = "wasm32")]
+        let _ = wait;
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn shutdown_async(&mut self) -> Option<std::thread::JoinHandle<()>> {
         self.cancel.store(true, Ordering::Relaxed);
         self.cmds = None;
@@ -1111,8 +1161,11 @@ impl Drop for ApiBackend {
 
 struct Worker {
     cfg: ApiConfig,
+    #[cfg(not(target_arch = "wasm32"))]
     mcp: Option<AgentProcess>,
-    /// In-process tool calls (Android and desktop without MCP).
+    #[cfg(target_arch = "wasm32")]
+    mcp: Option<()>,
+    /// In-process tool calls (Android, desktop without MCP, and wasm).
     tools_tx: Option<std::sync::mpsc::Sender<ControlRequest>>,
     tool_cwd: std::path::PathBuf,
     tool_shot: u64,
@@ -1149,11 +1202,16 @@ impl Worker {
     }
 
     fn run(&mut self, cmds: Receiver<Cmd>) {
+        #[cfg(not(target_arch = "wasm32"))]
         if self.mcp.is_some() {
             if let Err(e) = self.start_mcp() {
                 self.emit(Event::Error(e));
             }
         } else if self.tools_tx.is_some() {
+            self.load_curated_tools();
+        }
+        #[cfg(target_arch = "wasm32")]
+        if self.tools_tx.is_some() {
             self.load_curated_tools();
         }
         self.emit(Event::ToolsAvailable(!self.tools.is_empty()));
@@ -1210,8 +1268,511 @@ impl Worker {
                 }
             }
         }
+        #[cfg(not(target_arch = "wasm32"))]
         if let Some(mut m) = self.mcp.take() {
             m.shutdown(false);
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    async fn wasm_yield() {
+        let promise = js_sys::Promise::resolve(&wasm_bindgen::JsValue::UNDEFINED);
+        let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
+    }
+
+    /// Browser agent loop: poll commands and await HTTP / tool replies without blocking the UI.
+    #[cfg(target_arch = "wasm32")]
+    async fn run_async(&mut self, cmds: Receiver<Cmd>) {
+        if self.tools_tx.is_some() {
+            self.load_curated_tools();
+        }
+        self.emit(Event::ToolsAvailable(!self.tools.is_empty()));
+        self.emit(Event::Documents(true));
+        self.emit(Event::Ready { agent: format!("{} · {}", self.cfg.name, self.cfg.model), images: true });
+        let configured = ModelInfo { id: self.cfg.model.clone(), name: self.cfg.model.clone(), description: String::new() };
+        if !self.cfg.model.is_empty() {
+            self.emit(Event::ModelsNote(None));
+            self.emit(Event::Models { current: self.cfg.model.clone(), available: vec![configured] });
+        }
+        loop {
+            match cmds.try_recv() {
+                Ok(Cmd::Prompt(parts)) => self.turn_async(parts).await,
+                Ok(Cmd::SetModel(m)) => {
+                    self.cfg.model = m;
+                    self.no_cache_control.set(false);
+                }
+                Ok(Cmd::SetRequestTimeout(secs)) => self.cfg.request_timeout_s = secs,
+                Ok(Cmd::SetReasoningEffort(effort)) => {
+                    self.cfg.reasoning_effort = super::agents::reasoning_effort(&effort);
+                    self.no_reasoning.set(false);
+                }
+                Ok(Cmd::SetServiceTier(tier)) => {
+                    if tier == ServiceTier::Default || self.cfg.protocol.service_tiers(&self.cfg.base_url, self.cfg.openai_responses).contains(&tier)
+                    {
+                        self.service_tier = tier;
+                    }
+                }
+                Ok(Cmd::SetInstructions(text)) => self.note = super::acp::system_note(&text),
+                Ok(Cmd::NewChat) => {
+                    self.history.clear();
+                    self.session_id = new_session_id();
+                    self.gemini_sigs.borrow_mut().clear();
+                    self.cancel.store(false, Ordering::Relaxed);
+                    self.emit(Event::Ready { agent: format!("{} · {}", self.cfg.name, self.cfg.model), images: true });
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => Self::wasm_yield().await,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+            }
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    async fn turn_async(&mut self, parts: Vec<PromptPart>) {
+        let _ = self.refresh_tools();
+        self.history.push(user_message(self.cfg.protocol, &parts));
+        let mut dropped = drop_old_views(&mut self.history, MAX_HISTORY_IMAGES);
+        let mut keep = MAX_HISTORY_IMAGES;
+        while keep > 0 && media_bytes(&self.history) > MAX_REQUEST_MEDIA {
+            keep -= 1;
+            dropped |= drop_old_views(&mut self.history, keep);
+        }
+        let trimmed = self.trim_history();
+        if (dropped || trimmed) && self.cfg.protocol == Protocol::Anthropic {
+            drop_thinking(&mut self.history);
+        }
+        let media = media_bytes(&self.history);
+        if media > MAX_REQUEST_MEDIA {
+            self.history.pop();
+            let mb = |b: usize| format!("{:.1}", (b / 4 * 3) as f64 / (1024.0 * 1024.0));
+            let max = ((MAX_REQUEST_MEDIA / 4 * 3) / (1024 * 1024)).to_string();
+            self.emit(Event::Error(tr!("ui.ai_request_too_big", size = &mb(media), max = &max)));
+            self.emit(Event::TurnEnded { reason: "error".into() });
+            return;
+        }
+        let carries_media = self.history.last().is_some_and(|m| media_bytes(std::slice::from_ref(m)) > 0);
+        let mut first = true;
+        loop {
+            let sound = self.history.len();
+            if self.cancel.load(Ordering::Relaxed) {
+                self.emit(Event::TurnEnded { reason: "cancelled".into() });
+                return;
+            }
+            let reply = match self.request_async().await {
+                Ok(_) if self.cancel.load(Ordering::Relaxed) => {
+                    self.history.truncate(sound);
+                    self.emit(Event::TurnEnded { reason: "cancelled".into() });
+                    return;
+                }
+                Ok(r) => r,
+                Err(_) if self.cancel.load(Ordering::Relaxed) => {
+                    self.history.truncate(sound);
+                    self.emit(Event::TurnEnded { reason: "cancelled".into() });
+                    return;
+                }
+                Err(e) if context_full(&e) => {
+                    let removed = drop_oldest_turn(&mut self.history);
+                    if removed == 0 {
+                        self.emit(Event::Error(format!("{e}\n{}", tr!("ui.agent_chat_context_full_new_chat"))));
+                        self.emit(Event::TurnEnded { reason: "error".into() });
+                        return;
+                    }
+                    if self.cfg.protocol == Protocol::Anthropic {
+                        drop_finished_thinking(&mut self.history);
+                    }
+                    self.emit(Event::Text { thought: true, text: tr!("ui.agent_chat_context_trimmed").to_owned() });
+                    continue;
+                }
+                Err(e) if first && carries_media => {
+                    self.history.truncate(sound.saturating_sub(1));
+                    self.emit(Event::Error(format!("{e} ({})", tr!("ui.ai_media_message_dropped"))));
+                    self.emit(Event::TurnEnded { reason: "error".into() });
+                    return;
+                }
+                Err(e) => {
+                    self.emit(Event::Error(e));
+                    self.emit(Event::TurnEnded { reason: "error".into() });
+                    return;
+                }
+            };
+            first = false;
+            if !reply.streamed {
+                for (thought, text) in reply.text {
+                    self.emit(Event::Text { thought, text });
+                }
+            }
+            if let Some(usage) = reply.usage {
+                self.emit(Event::Usage(usage));
+            }
+            self.history.push(reply.assistant);
+            if reply.calls.is_empty() {
+                self.emit(Event::TurnEnded { reason: reply.stop.into() });
+                return;
+            }
+            let mut results = Vec::new();
+            for c in reply.calls.iter().take(self.tool_loop_cap()) {
+                let args = c.arguments.clone().unwrap_or_else(|_| json!({}));
+                let title = tool_title(&c.name, &args);
+                let tool_id = format!("{}-{}", c.id, self.next);
+                self.emit(Event::Tool {
+                    id: tool_id.clone(),
+                    title: Some(title),
+                    kind: Some(String::new()),
+                    status: Some(ToolStatus::InProgress),
+                    input: c.arguments.as_ref().ok().filter(|a| a.is_object()).cloned(),
+                    output: None,
+                });
+                let output = if self.cancel.load(Ordering::Relaxed) {
+                    ToolOutput::plain("cancelled by the user".to_string(), true)
+                } else if let Err(e) = &c.arguments {
+                    ToolOutput::plain(format!("Not run: {e}"), true)
+                } else if !self.tool_names.iter().any(|n| n == &c.name) {
+                    ToolOutput::plain(format!("unknown tool `{}`", c.name), true)
+                } else if self.in_process_tools() {
+                    self.run_tool_async(&c.name, args).await
+                } else {
+                    ToolOutput::plain("no SolidCraft tools in this session".into(), true)
+                };
+                let output = if !output.failed
+                    && self.cfg.auto_attach_view
+                    && self.in_process_tools()
+                    && matches!(c.name.as_str(), "call_command" | "batch")
+                {
+                    let shot = self.run_tool_async("capture_view", json!({"view": "current"})).await;
+                    if shot.failed { output } else { merge_tool_outputs(output, shot) }
+                } else {
+                    output
+                };
+                let shown = output.display_text();
+                self.emit(Event::Tool {
+                    id: tool_id,
+                    title: None,
+                    kind: None,
+                    status: Some(if output.failed { ToolStatus::Failed } else { ToolStatus::Completed }),
+                    input: None,
+                    output: Some(shown),
+                });
+                match self.cfg.protocol {
+                    Protocol::OpenAi => self.history.push(openai_tool_message(&c.id, &output)),
+                    Protocol::Anthropic => results.push(anthropic_tool_result(&c.id, &output)),
+                }
+            }
+            if self.cfg.protocol == Protocol::Anthropic && !results.is_empty() {
+                self.history.push(json!({"role": "user", "content": results}));
+            }
+            if drop_old_views(&mut self.history, MAX_HISTORY_IMAGES) && self.cfg.protocol == Protocol::Anthropic {
+                drop_finished_thinking(&mut self.history);
+            }
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    async fn request_async(&self) -> Result<Reply, String> {
+        if self.cfg.protocol == Protocol::OpenAi && super::agents::is_opencode_go(&self.cfg.base_url) {
+            return self.go_request_async().await;
+        }
+        let responses = self.uses_responses();
+        let mut body = if responses { self.responses_body() } else { self.body() };
+        self.add_service_tier(&mut body);
+        // Prefer SSE when the host installed a streaming hook (fetch ReadableStream).
+        if super::backend::wasm_http().is_some() {
+            let kind = if responses {
+                StreamKind::Responses
+            } else if self.cfg.protocol == Protocol::Anthropic {
+                StreamKind::Anthropic
+            } else {
+                StreamKind::OpenAiChat
+            };
+            match self.post_stream_async(kind, &body).await {
+                Ok(StreamOutcome::Streamed(r)) => return r,
+                Ok(StreamOutcome::Json(status, v)) => {
+                    if responses {
+                        return if status == 200 { responses_reply(&v) } else { Err(http_error(status, &v)) };
+                    }
+                    if status != 200 {
+                        return Err(http_error(status, &v));
+                    }
+                    return Ok(reply(self.cfg.protocol, &v));
+                }
+                Err(e) if should_try_alternate_url(&e) => {
+                    // Fall through to non-streaming post_async (also tries the alternate URL).
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        let (mut status, mut v) = self.post_async(&body).await?;
+        if responses {
+            return if status == 200 { responses_reply(&v) } else { Err(http_error(status, &v)) };
+        }
+        if !self.no_cache_control.get() && body.get("cache_control").is_some() && rejected_cache_control(status, &v) {
+            self.no_cache_control.set(true);
+            if let Some(obj) = body.as_object_mut() {
+                obj.remove("cache_control");
+            }
+            (status, v) = self.post_async(&body).await?;
+        }
+        let refused = self.cfg.protocol == Protocol::OpenAi
+            && status == 400
+            && !self.tools.is_empty()
+            && !self.no_reasoning.get()
+            && self.reasoning_effort().is_none()
+            && http_error(status, &v).contains("reasoning_effort");
+        if refused {
+            self.no_reasoning.set(true);
+            body["reasoning_effort"] = json!("none");
+            let (status, v) = self.post_async(&body).await?;
+            return if status == 200 { Ok(reply(self.cfg.protocol, &v)) } else { Err(http_error(status, &v)) };
+        }
+        if status != 200 {
+            return Err(http_error(status, &v));
+        }
+        Ok(reply(self.cfg.protocol, &v))
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    async fn post_stream_async(&self, kind: StreamKind, body: &Value) -> Result<StreamOutcome, String> {
+        let (url, headers) = self.post_headers_and_url(true);
+        let req = HttpRequest { method: "POST", url, headers, body: Some(body.to_string().into_bytes()), timeout_s: self.limit_s() };
+        match self.send_stream_async(kind, req).await {
+            Ok(r) => Ok(r),
+            Err(e) if should_try_alternate_url(&e) => {
+                let alt = self.cfg.alternate_base_url.trim();
+                if self.cfg.fallback_enabled && !alt.is_empty() {
+                    let (url, headers) = self.post_headers_for_base(alt, true);
+                    let req = HttpRequest { method: "POST", url, headers, body: Some(body.to_string().into_bytes()), timeout_s: self.limit_s() };
+                    self.send_stream_async(kind, req).await
+                } else {
+                    Err(e)
+                }
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    async fn send_stream_async(&self, kind: StreamKind, req: HttpRequest) -> Result<StreamOutcome, String> {
+        let Some((_, stream)) = super::backend::wasm_http() else {
+            return Err("browser agent HTTP is not installed".into());
+        };
+        let (line_tx, line_rx) = channel::<Option<String>>();
+        let (done_tx, done_rx) = channel();
+        let started = web_time::Instant::now();
+        stream(req, line_tx, done_tx);
+        let mut framer = SseFramer::default();
+        let mut parser = SseParser::new(kind);
+        let mut emit_chunk = |thought: bool, text: &str| {
+            if !text.is_empty() && !self.cancel.load(Ordering::Relaxed) {
+                let _ = self.events.send(Event::Text { thought, text: text.to_string() });
+                (self.wake)();
+            }
+        };
+        let backstop = Duration::from_secs(self.limit_s().saturating_add(5));
+        loop {
+            if self.cancel.load(Ordering::Relaxed) {
+                return Err("cancelled by the user".into());
+            }
+            while let Ok(line) = line_rx.try_recv() {
+                match line {
+                    Some(line) => {
+                        if let Some((ev, data)) = framer.push_line(&line) {
+                            parser.on_event(&ev, &data, &mut emit_chunk);
+                        }
+                    }
+                    None => {}
+                }
+            }
+            match done_rx.try_recv() {
+                Ok(Ok(resp)) => {
+                    while let Ok(Some(line)) = line_rx.try_recv() {
+                        if let Some((ev, data)) = framer.push_line(&line) {
+                            parser.on_event(&ev, &data, &mut emit_chunk);
+                        }
+                    }
+                    if resp.streamed {
+                        if let Some((ev, data)) = framer.flush() {
+                            parser.on_event(&ev, &data, &mut emit_chunk);
+                        }
+                        if self.cancel.load(Ordering::Relaxed) {
+                            return Ok(StreamOutcome::Streamed(Err("cancelled by the user".into())));
+                        }
+                        return Ok(StreamOutcome::Streamed(parser.into_reply(&mut emit_chunk)));
+                    }
+                    return Ok(StreamOutcome::Json(resp.status, serde_json::from_slice(&resp.body).unwrap_or(Value::Null)));
+                }
+                Ok(Err(e)) => return Err(request_error(e, started.elapsed(), self.limit_s())),
+                Err(std::sync::mpsc::TryRecvError::Empty) if started.elapsed() < backstop => Self::wasm_yield().await,
+                Err(std::sync::mpsc::TryRecvError::Empty) => return Err(timed_out(self.limit_s())),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => return Err("the request ended without an answer".into()),
+            }
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    async fn go_request_async(&self) -> Result<Reply, String> {
+        let mapped = go_protocol(&self.cfg.model);
+        let mut order = vec![mapped];
+        for p in [GoProtocol::Chat, GoProtocol::Responses, GoProtocol::Messages, GoProtocol::Gemini] {
+            if p != mapped {
+                order.push(p);
+            }
+        }
+        let mut first_err: Option<String> = None;
+        for protocol in order {
+            let mut body = self.go_body(protocol);
+            if protocol == GoProtocol::Chat && !self.tools.is_empty() && self.no_reasoning.get() && self.reasoning_effort().is_none() {
+                body["reasoning_effort"] = json!("none");
+            }
+            let (status, v) = self.go_post_async(protocol, &body).await?;
+            if protocol == GoProtocol::Chat {
+                let refused = status == 400
+                    && !self.tools.is_empty()
+                    && !self.no_reasoning.get()
+                    && self.reasoning_effort().is_none()
+                    && http_error(status, &v).contains("reasoning_effort");
+                if refused {
+                    self.no_reasoning.set(true);
+                    body["reasoning_effort"] = json!("none");
+                    let (status, v) = self.go_post_async(protocol, &body).await?;
+                    if status == 200 {
+                        return Ok(reply(self.cfg.protocol, &v));
+                    }
+                    let e = http_error(status, &v);
+                    if first_err.is_none() {
+                        first_err = Some(e.clone());
+                    }
+                    if !should_try_next_go(status, &v) {
+                        return Err(e);
+                    }
+                    continue;
+                }
+            }
+            if status == 200 {
+                if protocol == GoProtocol::Chat {
+                    return Ok(reply(self.cfg.protocol, &v));
+                }
+                let made = Self::go_reply(protocol, &v);
+                if protocol == GoProtocol::Gemini {
+                    let mut sigs = self.gemini_sigs.borrow_mut();
+                    for (call, sig) in made.calls.iter().zip(go_gemini_signatures(&v)) {
+                        if let Some(s) = sig {
+                            sigs.insert(call.id.clone(), s);
+                        }
+                    }
+                }
+                return Ok(made);
+            }
+            let e = http_error(status, &v);
+            if first_err.is_none() {
+                first_err = Some(e.clone());
+            }
+            if !should_try_next_go(status, &v) {
+                return Err(e);
+            }
+        }
+        Err(first_err.unwrap_or_else(|| "the request ended without an answer".to_string()))
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    async fn go_post_async(&self, protocol: GoProtocol, body: &Value) -> Result<(u16, Value), String> {
+        let mut headers = vec![("Content-Type".to_string(), "application/json".to_string())];
+        headers.push(("x-opencode-session".to_string(), self.session_id.clone()));
+        if protocol == GoProtocol::Messages {
+            headers.push(("anthropic-version".to_string(), ANTHROPIC_VERSION.to_string()));
+        }
+        if let Some(k) = &self.cfg.key {
+            headers.push(("Authorization".into(), format!("Bearer {k}")));
+        }
+        self.post_to_async(go_url(&self.cfg.model, protocol), headers, body).await
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    async fn post_async(&self, body: &Value) -> Result<(u16, Value), String> {
+        let (url, headers) = self.post_headers_and_url(false);
+        match self.post_to_async(url, headers.clone(), body).await {
+            Ok(v) => Ok(v),
+            Err(e) if should_try_alternate_url(&e) => {
+                let alt = self.cfg.alternate_base_url.trim();
+                if self.cfg.fallback_enabled && !alt.is_empty() {
+                    let (url, headers) = self.post_headers_for_base(alt, false);
+                    self.post_to_async(url, headers, body).await.map_err(|alt_err| if alt_err.is_empty() { e } else { format!("{e}\n{alt_err}") })
+                } else {
+                    Err(e)
+                }
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    async fn post_to_async(&self, url: String, headers: Vec<(String, String)>, body: &Value) -> Result<(u16, Value), String> {
+        let req = HttpRequest { method: "POST", url, headers, body: Some(body.to_string().into_bytes()), timeout_s: self.limit_s() };
+        self.send_async(req).await
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    async fn send_async(&self, req: HttpRequest) -> Result<(u16, Value), String> {
+        let Some((http, _)) = super::backend::wasm_http() else {
+            return Err("browser agent HTTP is not installed".into());
+        };
+        let (tx, rx) = channel();
+        let started = web_time::Instant::now();
+        http(req, tx);
+        let backstop = Duration::from_secs(self.limit_s().saturating_add(5));
+        let (status, bytes) = loop {
+            if self.cancel.load(Ordering::Relaxed) {
+                return Err("cancelled by the user".into());
+            }
+            match rx.try_recv() {
+                Ok(r) => break r.map_err(|e| request_error(e, started.elapsed(), self.limit_s()))?,
+                Err(std::sync::mpsc::TryRecvError::Empty) if started.elapsed() < backstop => Self::wasm_yield().await,
+                Err(std::sync::mpsc::TryRecvError::Empty) => return Err(timed_out(self.limit_s())),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => return Err("the request ended without an answer".into()),
+            }
+        };
+        Ok((status, serde_json::from_slice(&bytes).unwrap_or(Value::Null)))
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    async fn control_call_async(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        let tx = self.tools_tx.as_ref().ok_or_else(|| "no SolidCraft tools in this session".to_string())?;
+        let (req, rx) = ControlRequest::new(method, params);
+        tx.send(req).map_err(|_| "the SolidCraft tools channel closed".to_string())?;
+        (self.wake)();
+        let deadline = web_time::Instant::now() + TOOL_TIMEOUT;
+        loop {
+            if self.cancel.load(Ordering::Relaxed) {
+                return Err("cancelled by the user".into());
+            }
+            match rx.try_recv() {
+                Ok(reply) => {
+                    if reply.get("ok").and_then(Value::as_bool) == Some(true) {
+                        return Ok(reply.get("result").cloned().unwrap_or(Value::Null));
+                    }
+                    return Err(reply.get("error").and_then(Value::as_str).unwrap_or("error").to_string());
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) if web_time::Instant::now() < deadline => {
+                    (self.wake)();
+                    Self::wasm_yield().await;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => return Err("the SolidCraft tools did not answer".into()),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => return Err("the SolidCraft tools did not answer".into()),
+            }
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    async fn run_tool_async(&mut self, name: &str, args: Value) -> ToolOutput {
+        if self.cancel.load(Ordering::Relaxed) {
+            return ToolOutput::plain("cancelled by the user".to_string(), true);
+        }
+        match name {
+            "capture_view" => self.capture_view_tool(args),
+            _ => match map_tool(name, &args) {
+                Ok((method, params)) => match self.control_call_async(&method, params).await {
+                    Ok(result) => result_to_tool_output(&result, false),
+                    Err(e) => ToolOutput::plain(e, true),
+                },
+                Err(e) => ToolOutput::plain(e, true),
+            },
         }
     }
 
@@ -1224,19 +1785,20 @@ impl Worker {
     }
 
     /// One MCP request to the server; its `result`.
+    #[cfg(not(target_arch = "wasm32"))]
     fn mcp_call(&mut self, method: &str, params: Value) -> Result<Value, String> {
         let Some(m) = self.mcp.as_ref() else { return Err("no SolidCraft tools in this session".into()) };
         self.next += 1;
         let id = self.next;
         m.send(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
-        let deadline = std::time::Instant::now() + TOOL_TIMEOUT;
+        let deadline = web_time::Instant::now() + TOOL_TIMEOUT;
         loop {
             // Wait in short slices so Stop and Send now do not wait for a slow tool: its late
             // answer is skipped later (its id no longer matches).
             if self.cancel.load(Ordering::Relaxed) {
                 return Err("cancelled by the user".into());
             }
-            let left = deadline.saturating_duration_since(std::time::Instant::now()).min(CANCEL_POLL);
+            let left = deadline.saturating_duration_since(web_time::Instant::now()).min(CANCEL_POLL);
             match m.from_agent.recv_timeout(left) {
                 Ok(FromAgent::Line(l)) => {
                     let Ok(v) = serde_json::from_str::<Value>(l.trim()) else { continue };
@@ -1249,12 +1811,13 @@ impl Worker {
                     return Ok(v.get("result").cloned().unwrap_or(Value::Null));
                 }
                 Ok(FromAgent::Exited(_)) => return Err("the SolidCraft tools stopped".into()),
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) if std::time::Instant::now() < deadline => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) if web_time::Instant::now() < deadline => {}
                 Err(_) => return Err("the SolidCraft tools did not answer".into()),
             }
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn start_mcp(&mut self) -> Result<(), String> {
         if self.mcp.is_none() {
             return Ok(());
@@ -1272,6 +1835,7 @@ impl Worker {
     /// Lists the tools again, so a plugin installed, enabled or removed since the last turn is
     /// offered (or no longer offered) from the next turn on. Both lists change together.
     fn refresh_tools(&mut self) -> Result<(), String> {
+        #[cfg(not(target_arch = "wasm32"))]
         if self.mcp.is_some() {
             let list = self.mcp_call("tools/list", json!({}))?;
             self.tools = match self.cfg.protocol {
@@ -1307,12 +1871,12 @@ impl Worker {
         // Wake the UI/logic pass so `drain_control` runs while we wait — required when the Android
         // window is gone and only `UserEvent::RunLogicNow` keeps App::logic ticking.
         (self.wake)();
-        let deadline = std::time::Instant::now() + TOOL_TIMEOUT;
+        let deadline = web_time::Instant::now() + TOOL_TIMEOUT;
         loop {
             if self.cancel.load(Ordering::Relaxed) {
                 return Err("cancelled by the user".into());
             }
-            let left = deadline.saturating_duration_since(std::time::Instant::now()).min(CANCEL_POLL);
+            let left = deadline.saturating_duration_since(web_time::Instant::now()).min(CANCEL_POLL);
             match rx.recv_timeout(left) {
                 Ok(reply) => {
                     if reply.get("ok").and_then(Value::as_bool) == Some(true) {
@@ -1320,7 +1884,7 @@ impl Worker {
                     }
                     return Err(reply.get("error").and_then(Value::as_str).unwrap_or("error").to_string());
                 }
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) if std::time::Instant::now() < deadline => {
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) if web_time::Instant::now() < deadline => {
                     (self.wake)();
                 }
                 Err(_) => return Err("the SolidCraft tools did not answer".into()),
@@ -1516,9 +2080,16 @@ impl Worker {
                 } else {
                     // A plugin tool goes back by its MCP name, and through the same approval
                     // gate as every other call: the app asks before it runs.
-                    match self.mcp_call("tools/call", json!({"name": mcp_tool_name(&c.name), "arguments": args})) {
-                        Ok(r) => extract_tool_output(&r),
-                        Err(e) => ToolOutput::plain(e, true),
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        match self.mcp_call("tools/call", json!({"name": mcp_tool_name(&c.name), "arguments": args})) {
+                            Ok(r) => extract_tool_output(&r),
+                            Err(e) => ToolOutput::plain(e, true),
+                        }
+                    }
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                        ToolOutput::plain("no SolidCraft tools in this session".into(), true)
                     }
                 };
                 let output = if !output.failed
@@ -1992,12 +2563,26 @@ impl Worker {
         self.post_to(go_url(&self.cfg.model, protocol), headers, body)
     }
 
+    /// Sync HTTP is desktop-only; the browser path uses [`Self::send_async`].
+    #[cfg(target_arch = "wasm32")]
+    fn send(&self, req: HttpRequest) -> Result<(u16, Value), String> {
+        let _ = req;
+        Err("browser agent HTTP runs asynchronously".into())
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn send_stream(&self, _stream: &HttpStreamFn, _kind: StreamKind, req: HttpRequest) -> Result<StreamOutcome, String> {
+        let _ = req;
+        Err("browser agent HTTP runs asynchronously".into())
+    }
+
     /// The request runs on a thread of its own so that Stop does not wait for the model: a
     /// cancelled one is abandoned (the host's own timeout ends it) and its answer dropped.
+    #[cfg(not(target_arch = "wasm32"))]
     fn send(&self, req: HttpRequest) -> Result<(u16, Value), String> {
         let (tx, rx) = channel();
         let http = self.cfg.http.clone();
-        let started = std::time::Instant::now();
+        let started = web_time::Instant::now();
         // No thread for the request: it fails with the operating system's reason.
         crate::worker::spawn("agent request", move || {
             let _ = tx.send(http(&req));
@@ -2022,6 +2607,7 @@ impl Worker {
 
     /// Runs a streaming SSE request on its own thread, emitting live chunks as lines arrive and
     /// checking cancellation between every line so Stop is instant.
+    #[cfg(not(target_arch = "wasm32"))]
     fn send_stream(&self, stream: &HttpStreamFn, kind: StreamKind, req: HttpRequest) -> Result<StreamOutcome, String> {
         let (tx, rx) = channel();
         let stream = stream.clone();
@@ -2030,7 +2616,7 @@ impl Worker {
         let turn_cancel = self.cancel.clone();
         let req_cancel = Arc::new(AtomicBool::new(false));
         let stop = req_cancel.clone();
-        let started = std::time::Instant::now();
+        let started = web_time::Instant::now();
         // No thread for the stream: as in `send`, it fails with the operating system's reason.
         crate::worker::spawn("agent stream", move || {
             let cancelled = || stop.load(Ordering::Relaxed) || turn_cancel.load(Ordering::Relaxed);
@@ -3982,14 +4568,14 @@ mod tests {
         let ctx = StartContext { cwd: std::env::temp_dir(), bridge: None, tools: None, wake: Box::new(|| {}) };
         let mut b = ApiBackend::start(cfg, ctx).unwrap();
         let wait = |b: &mut ApiBackend, events: &mut Vec<Event>| {
-            let start = std::time::Instant::now();
+            let start = web_time::Instant::now();
             while !events.iter().any(|e| matches!(e, Event::TurnEnded { .. })) && start.elapsed() < Duration::from_secs(10) {
                 events.extend(b.poll());
                 std::thread::sleep(Duration::from_millis(10));
             }
         };
         b.prompt(&[PromptPart::Text("long job".into())]);
-        let start = std::time::Instant::now();
+        let start = web_time::Instant::now();
         wait_for_seen(&seen);
         b.cancel();
         let mut events = Vec::new();
@@ -4132,7 +4718,7 @@ mod tests {
         let run = |b: &mut ApiBackend, f: &dyn Fn(&mut ApiBackend), want: usize| {
             f(b);
             let mut events = Vec::new();
-            let start = std::time::Instant::now();
+            let start = web_time::Instant::now();
             while events.iter().filter(|e| matches!(e, Event::TurnEnded { .. } | Event::Ready { .. })).count() < want
                 && start.elapsed() < Duration::from_secs(10)
             {
@@ -4187,7 +4773,7 @@ mod tests {
         let ctx = StartContext { cwd: std::env::temp_dir(), bridge: None, tools: None, wake: Box::new(|| {}) };
         let mut b = ApiBackend::start(cfg, ctx).unwrap();
         let mut events = Vec::new();
-        let start = std::time::Instant::now();
+        let start = web_time::Instant::now();
         while !events.iter().any(|e| matches!(e, Event::Models { .. })) && start.elapsed() < Duration::from_secs(10) {
             events.extend(b.poll());
             std::thread::sleep(Duration::from_millis(10));
@@ -4368,7 +4954,7 @@ mod tests {
     /// Poll a scripted backend until its turn ends (ten seconds at most).
     fn wait_for_turn(b: &mut ApiBackend) -> Vec<Event> {
         let mut events = Vec::new();
-        let start = std::time::Instant::now();
+        let start = web_time::Instant::now();
         while !events.iter().any(|e| matches!(e, Event::TurnEnded { .. })) && start.elapsed() < Duration::from_secs(10) {
             events.extend(b.poll());
             std::thread::sleep(Duration::from_millis(10));
@@ -4455,7 +5041,7 @@ mod tests {
         let run = |b: &mut ApiBackend, f: &dyn Fn(&mut ApiBackend), want: usize| {
             f(b);
             let mut events = Vec::new();
-            let start = std::time::Instant::now();
+            let start = web_time::Instant::now();
             while events.iter().filter(|e| matches!(e, Event::TurnEnded { .. } | Event::Ready { .. })).count() < want
                 && start.elapsed() < Duration::from_secs(10)
             {
@@ -4816,7 +5402,7 @@ mod tests {
         let ctx = StartContext { cwd: std::env::temp_dir(), bridge: None, tools: None, wake: Box::new(|| {}) };
         let mut b = ApiBackend::start(cfg, ctx).unwrap();
         let mut events = Vec::new();
-        let start = std::time::Instant::now();
+        let start = web_time::Instant::now();
         while !events.iter().any(|e| matches!(e, Event::Models { .. })) && start.elapsed() < Duration::from_secs(10) {
             events.extend(b.poll());
             std::thread::sleep(Duration::from_millis(10));
@@ -5897,8 +6483,8 @@ mod tests {
         let events = wait_for_turn(&mut b);
         assert!(matches!(events.last(), Some(Event::TurnEnded { reason }) if reason == "cancelled"), "{events:?}");
         assert!(!events.iter().any(|e| matches!(e, Event::Text { text, .. } if text == "Second")), "{events:?}");
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while !stopped_early.load(Ordering::Relaxed) && std::time::Instant::now() < deadline {
+        let deadline = web_time::Instant::now() + Duration::from_secs(5);
+        while !stopped_early.load(Ordering::Relaxed) && web_time::Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(stopped_early.load(Ordering::Relaxed), "on_line must return false after cancel");

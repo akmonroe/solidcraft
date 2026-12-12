@@ -7212,7 +7212,7 @@
   "ui.agent_chat_key_in_env": "Schlüssel gesetzt",
   "ui.agent_chat_last_missing": "Der zuletzt verwendete Agent ({agent}) ist nicht mehr verfügbar. Wählen Sie einen Agenten und klicken Sie dann auf „Erneut versuchen“.",
   "ui.agent_chat_left": "Links",
-  "ui.agent_chat_limit": "Der Agent hat die Grenze von {limit} Änderungen für eine Nachricht erreicht. Senden Sie eine weitere Nachricht, damit er weitermacht.",
+  "ui.agent_chat_limit": "Der Agent hat die Grenze von {limit} Schritten für diese Anfrage erreicht. Drücken Sie Weiter für einen weiteren Block.",
   "ui.agent_chat_login_found": "Anmeldung gefunden",
   "ui.agent_chat_minimize": "Zu einer Leiste minimieren",
   "ui.agent_chat_mode_all": "Alles",

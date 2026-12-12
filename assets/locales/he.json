@@ -7236,7 +7236,7 @@
   "ui.agent_chat_key_in_env": "מפתח מוגדר",
   "ui.agent_chat_last_missing": "הסוכן שבו השתמשת לאחרונה ({agent}) כבר אינו זמין. בחר סוכן ולחץ על „ניסיון חוזר”.",
   "ui.agent_chat_left": "שמאל",
-  "ui.agent_chat_limit": "הסוכן הגיע למגבלה של {limit} שינויים להודעה אחת. יש לשלוח הודעה נוספת כדי שימשיך.",
+  "ui.agent_chat_limit": "הסוכן הגיע למגבלת {limit} הצעדים לבקשה זו. לחצו על המשך למנה נוספת.",
   "ui.agent_chat_login_found": "נמצאה התחברות",
   "ui.agent_chat_minimize": "מזעור לפס",
   "ui.agent_chat_mode_all": "הכול",

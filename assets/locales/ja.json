@@ -7236,7 +7236,7 @@
   "ui.agent_chat_key_in_env": "キー設定済み",
   "ui.agent_chat_last_missing": "前回使用したエージェント ({agent}) は利用できなくなりました。エージェントを選んでから「再試行」を押してください。",
   "ui.agent_chat_left": "左",
-  "ui.agent_chat_limit": "エージェントが1メッセージあたりの変更上限 {limit} に達しました。続けさせるには、もう一度メッセージを送ってください。",
+  "ui.agent_chat_limit": "エージェントはこのリクエストで {limit} ステップの上限に達しました。続行で次のまとまりを開始します。",
   "ui.agent_chat_login_found": "ログイン情報あり",
   "ui.agent_chat_minimize": "細いバーに最小化",
   "ui.agent_chat_mode_all": "すべて",

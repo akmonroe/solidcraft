@@ -18,7 +18,6 @@ pub enum AddKind {
 }
 
 /// The Add agent dialog's fields.
-#[derive(Default)]
 pub struct AddState {
     pub kind: AddKind,
     pub name: String,
@@ -33,6 +32,8 @@ pub struct AddState {
     pub key: String,
     /// Seconds one model request may take.
     pub request_timeout_s: u64,
+    /// Design-changing steps allowed per user request before Continue.
+    pub max_steps: u32,
     /// Optional reasoning effort sent as `reasoning_effort`; empty sends nothing.
     pub reasoning_effort: String,
     pub openai_responses: bool,
@@ -51,6 +52,36 @@ pub struct AddState {
     listing: Option<ListingKey>,
     /// The fields were left, or the picker opened: take what they say now.
     list_again: bool,
+}
+
+impl Default for AddState {
+    fn default() -> Self {
+        Self {
+            kind: AddKind::default(),
+            name: String::new(),
+            command: String::new(),
+            installed: 0,
+            preset: 0,
+            protocol: Protocol::default(),
+            base_url: String::new(),
+            alternate_base_url: String::new(),
+            model: String::new(),
+            key: String::new(),
+            request_timeout_s: agents::DEFAULT_REQUEST_TIMEOUT_S,
+            max_steps: agents::DEFAULT_MAX_STEPS,
+            reasoning_effort: String::new(),
+            openai_responses: false,
+            error: None,
+            refused: None,
+            editing: None,
+            saved_key: false,
+            insecure_http_url: None,
+            confirm_insecure_http: None,
+            test: None,
+            listing: None,
+            list_again: false,
+        }
+    }
 }
 
 /// What the Add dialog's fields say, as far as a refusal can be about them: of the key only
@@ -393,6 +424,7 @@ pub fn open_edit(app: &mut SolveApp, id: &str) -> bool {
     let mut s = AddState {
         name: c.name.clone(),
         request_timeout_s: c.request_timeout_s.clamp(agents::MIN_REQUEST_TIMEOUT_S, agents::MAX_REQUEST_TIMEOUT_S),
+        max_steps: agents::max_steps(c.max_steps),
         reasoning_effort: c.reasoning_effort.clone(),
         openai_responses: c.kind == Kind::Api && c.openai_responses,
         editing: Some(c.id.clone()),
@@ -534,6 +566,24 @@ fn timeout_field(ui: &mut egui::Ui, secs: &mut u64, handle: &str) -> bool {
     r.changed()
 }
 
+/// Max steps per request: 5 to 200.
+fn max_steps_field(ui: &mut egui::Ui, steps: &mut u32, handle: &str) -> bool {
+    let r =
+        ui_kit::number_field(ui, steps, agents::MIN_MAX_STEPS..=agents::MAX_MAX_STEPS, 1.0, "").backing_on_hover_text(tr!("ui.ai_max_steps_hint"));
+    r.widget_info(|| {
+        let mut info = egui::WidgetInfo::drag_value(ui.is_enabled(), f64::from(*steps));
+        info.label = Some(tr!("ui.ai_max_steps").to_owned());
+        info
+    });
+    solidcraft_ui_registry::publish_target(handle, r.rect);
+    if r.changed() {
+        *steps = agents::max_steps(*steps);
+        true
+    } else {
+        false
+    }
+}
+
 /// The free-text reasoning effort field with its hover hint; true when the text changed.
 fn effort_field(ui: &mut egui::Ui, effort: &mut String, handle: &str, responses: bool) -> bool {
     let hint = if responses { "ui.ai_responses_reasoning_effort_hint" } else { "ui.ai_reasoning_effort_hint" };
@@ -573,17 +623,18 @@ pub fn page(app: &mut SolveApp, ui: &mut egui::Ui) {
                 ui_kit::help_icon(ui, tr!("ui.ai_show_features_note"));
             });
             let locked = app.policy.locks("ai_toolbar_button");
-            ui.add_enabled_ui(app.preferences.ai_features && !cfg!(target_arch = "wasm32"), |ui| {
+            ui.add_enabled_ui(app.preferences.ai_features, |ui| {
                 let response =
                     crate::policy::row(ui, locked, |ui| ui_kit::checkbox(ui, tr!("ui.ai_toolbar_button"), &mut app.preferences.ai_toolbar_button))
                         .backing_on_hover_text(tr!("ui.ai_toolbar_button_note"));
                 solidcraft_ui_registry::publish_handle("prefs:ai_toolbar_button", response.rect.center());
             });
-            if cfg!(target_arch = "wasm32") {
-                ui_kit::text(ui, tr!("ui.agent_chat_desktop_only"), ui_kit::Text::Hint("desktop"));
+            #[cfg(target_arch = "wasm32")]
+            {
+                ui_kit::text(ui, tr!("ui.agent_chat_web_api_only"), ui_kit::Text::Hint("web_api"));
             }
         });
-        ui.add_enabled_ui(app.preferences.ai_features && !cfg!(target_arch = "wasm32"), |ui| {
+        ui.add_enabled_ui(app.preferences.ai_features, |ui| {
             permissions_section(app, ui);
             #[cfg(not(target_arch = "wasm32"))]
             {
@@ -591,8 +642,8 @@ pub fn page(app: &mut SolveApp, ui: &mut egui::Ui) {
                 if app.preferences.ai_features && browsing && app.agent_chat.detection.is_none() && app.agent_chat.detecting.is_none() {
                     refresh(app, &ui.ctx().clone());
                 }
-                agents_section(app, ui);
             }
+            agents_section(app, ui);
             instructions_section(app, ui);
             allowed_folders_section(app, ui);
             panel_section(app, ui);
@@ -971,6 +1022,57 @@ fn control_channel(app: &mut SolveApp, ui: &mut egui::Ui) {
     }
 }
 
+/// Configured API agents only (no ACP discovery on the web).
+#[cfg(target_arch = "wasm32")]
+fn agents_section(app: &mut SolveApp, ui: &mut egui::Ui) {
+    let all: Vec<_> = agents::entries(app).into_iter().filter(|e| e.kind.is_api()).collect();
+    let d = &app.preferences.agent_default;
+    let default = if all.iter().any(|e| &e.id == d) { Some(d.clone()) } else { all.first().map(|e| e.id.clone()) };
+    let t = solidcraft_theme::Tokens::get();
+    ui_kit::settings_section_count(ui, "agents", tr!("ui.ai_agents"), Some(&all.len().to_string()), |ui| {
+        if all.is_empty() {
+            ui_kit::empty_box(ui, "assistant_agents", tr!("ai.prefs.no_agents"));
+            ui_kit::text(ui, tr!("ui.agent_chat_web_api_only"), ui_kit::Text::Hint("web_api_agents"));
+        }
+        for entry in &all {
+            ui.push_id(&entry.id, |ui| {
+                let detail = entry.detail();
+                let _ = crate::ui_kit::settings_search::block_gate(ui, &entry.name, Some(&format!("{} {detail}", entry.id)));
+                let card = ui_kit::settings_card(ui, |ui| {
+                    ui.label(egui::RichText::new(&entry.name).strong().size(t.font_label).color(t.form_ink));
+                    ui_kit::text(ui, &detail, ui_kit::Text::Hint("agent_detail"));
+                    ui.horizontal(|ui| {
+                        let is_default = default.as_deref() == Some(entry.id.as_str());
+                        let choice = ui_kit::button(
+                            ui,
+                            tr_by_id(if is_default { "ui.ai_default" } else { "ai.prefs.make_default" }),
+                            if is_default { ui_kit::Button::SmallSelected } else { ui_kit::Button::Small },
+                        );
+                        if choice.clicked() {
+                            app.preferences.agent_default = entry.id.clone();
+                        }
+                    });
+                    if let Some(c) = app.preferences.agents.iter_mut().find(|c| c.id == entry.id) {
+                        let label_w = ui_kit::ContentWidth::label(ui, tr!("ui.ai_max_steps")) + t.space_4;
+                        ui_kit::settings_form(ui, label_w, |ui| {
+                            ui_kit::row(ui, tr!("ui.ai_max_steps"), |ui| {
+                                let mut steps = agents::max_steps(c.max_steps);
+                                if max_steps_field(ui, &mut steps, &format!("prefs:ai_max_steps:{}", entry.id)) {
+                                    c.max_steps = steps;
+                                }
+                            });
+                        });
+                    }
+                });
+                let _ = card;
+            });
+        }
+        if ui_kit::button(ui, tr!("ui.ai_add_agent"), ui_kit::Button::Normal).clicked() {
+            open_add(app);
+        }
+    });
+}
+
 /// The agents: found and added, with Test, Default, a permission override and Remove.
 #[cfg(not(target_arch = "wasm32"))]
 fn agents_section(app: &mut SolveApp, ui: &mut egui::Ui) {
@@ -1066,10 +1168,11 @@ fn agents_section(app: &mut SolveApp, ui: &mut egui::Ui) {
                             ui_kit::settings_short_note(ui, &detail).backing_on_hover_text(&entry.id);
                             // Wide enough for an endpoint's "Request timeout", "Reasoning effort",
                             // or any harness option label so all rows in the card line up.
-                            let mut label_w = [tr!("ui.ai_permissions"), tr!("ui.ai_request_timeout"), tr!("ui.ai_reasoning_effort")]
-                                .iter()
-                                .map(|label| ui_kit::ContentWidth::label(ui, label) + t.space_4)
-                                .fold(0.0, f32::max);
+                            let mut label_w =
+                                [tr!("ui.ai_permissions"), tr!("ui.ai_request_timeout"), tr!("ui.ai_max_steps"), tr!("ui.ai_reasoning_effort")]
+                                    .iter()
+                                    .map(|label| ui_kit::ContentWidth::label(ui, label) + t.space_4)
+                                    .fold(0.0, f32::max);
                             for option in &harness_options {
                                 let name = if super::panel::is_service_tier_option(option) {
                                     tr!("ui.agent_chat_service_tier")
@@ -1251,25 +1354,35 @@ fn agents_section(app: &mut SolveApp, ui: &mut egui::Ui) {
                                     filter_resp.backing_on_hover_text(tr!("ui.ai_visible_models_tip"));
                                 });
                             });
-                            if entry.kind == Kind::Api
+                            if !entry.found
                                 && let Some(c) = app.preferences.agents.iter_mut().find(|c| c.id == entry.id)
                             {
                                 ui_kit::settings_form(ui, label_w, |ui| {
-                                    ui_kit::row(ui, tr!("ui.ai_request_timeout"), |ui| {
-                                        let mut secs = entry.request_timeout_s;
-                                        if timeout_field(ui, &mut secs, &format!("prefs:ai_timeout:{}", entry.id)) {
-                                            c.request_timeout_s = secs;
-                                            retimed = Some((entry.id.clone(), secs));
+                                    if entry.kind == Kind::Api {
+                                        ui_kit::row(ui, tr!("ui.ai_request_timeout"), |ui| {
+                                            let mut secs = entry.request_timeout_s;
+                                            if timeout_field(ui, &mut secs, &format!("prefs:ai_timeout:{}", entry.id)) {
+                                                c.request_timeout_s = secs;
+                                                retimed = Some((entry.id.clone(), secs));
+                                            }
+                                        });
+                                    }
+                                    ui_kit::row(ui, tr!("ui.ai_max_steps"), |ui| {
+                                        let mut steps = agents::max_steps(c.max_steps);
+                                        if max_steps_field(ui, &mut steps, &format!("prefs:ai_max_steps:{}", entry.id)) {
+                                            c.max_steps = steps;
                                         }
                                     });
-                                    ui_kit::row(ui, tr!("ui.ai_reasoning_effort"), |ui| {
-                                        let mut effort = c.reasoning_effort.clone();
-                                        if effort_field(ui, &mut effort, &format!("prefs:ai_reasoning:{}", entry.id), entry.openai_responses) {
-                                            let effort = agents::reasoning_effort(&effort);
-                                            c.reasoning_effort = effort.clone();
-                                            reeffort = Some((entry.id.clone(), effort));
-                                        }
-                                    });
+                                    if entry.kind == Kind::Api {
+                                        ui_kit::row(ui, tr!("ui.ai_reasoning_effort"), |ui| {
+                                            let mut effort = c.reasoning_effort.clone();
+                                            if effort_field(ui, &mut effort, &format!("prefs:ai_reasoning:{}", entry.id), entry.openai_responses) {
+                                                let effort = agents::reasoning_effort(&effort);
+                                                c.reasoning_effort = effort.clone();
+                                                reeffort = Some((entry.id.clone(), effort));
+                                            }
+                                        });
+                                    }
                                 });
                             }
                             if !harness_options.is_empty() || !api_tiers.is_empty() {
@@ -1691,6 +1804,9 @@ pub fn dialog(app: &mut SolveApp, ctx: &egui::Context) {
                     ui_kit::row(ui, tr!("ui.agent_chat_command"), |ui| {
                         ui_kit::text_field(ui, &mut s.command, tr!("ui.ai_command_hint"));
                     });
+                    ui_kit::row(ui, tr!("ui.ai_max_steps"), |ui| {
+                        max_steps_field(ui, &mut s.max_steps, "ai_add:max_steps");
+                    });
                     ui_kit::text(ui, tr!("ui.agent_chat_custom_hint"), ui_kit::Text::Note("custom"));
                 }
                 AddKind::Api => {
@@ -1778,6 +1894,9 @@ pub fn dialog(app: &mut SolveApp, ctx: &egui::Context) {
                     ui_kit::row(ui, tr!("ui.ai_request_timeout"), |ui| {
                         timeout_field(ui, &mut s.request_timeout_s, "ai_add:request_timeout");
                     });
+                    ui_kit::row(ui, tr!("ui.ai_max_steps"), |ui| {
+                        max_steps_field(ui, &mut s.max_steps, "ai_add:max_steps");
+                    });
                     ui_kit::row(ui, tr!("ui.ai_reasoning_effort"), |ui| {
                         effort_field(ui, &mut s.reasoning_effort, "ai_add:reasoning_effort", s.openai_responses);
                     });
@@ -1852,6 +1971,7 @@ pub fn dialog(app: &mut SolveApp, ctx: &egui::Context) {
                 request_timeout_s: s.request_timeout_s,
                 reasoning_effort: agents::reasoning_effort(&s.reasoning_effort),
                 openai_responses: s.protocol == Protocol::OpenAi && s.openai_responses && !agents::is_opencode_go(&s.base_url),
+                max_steps: agents::max_steps(s.max_steps),
                 problem: None,
                 install: "",
             };
@@ -1923,6 +2043,7 @@ fn add_agent(app: &mut SolveApp) -> Result<(), String> {
             c.allow_insecure_http = s.allow_insecure_http();
             c.model = s.model.trim().to_string();
             c.request_timeout_s = s.request_timeout_s.clamp(agents::MIN_REQUEST_TIMEOUT_S, agents::MAX_REQUEST_TIMEOUT_S);
+            c.max_steps = agents::max_steps(s.max_steps);
             c.reasoning_effort = agents::reasoning_effort(&s.reasoning_effort);
             c.openai_responses = c.kind == Kind::Api && s.openai_responses && !agents::is_opencode_go(&c.base_url);
             if c.model.is_empty() {
@@ -1941,6 +2062,7 @@ fn add_agent(app: &mut SolveApp) -> Result<(), String> {
             c.id = agents::new_id(&app.preferences, c.kind.id());
         }
     }
+    c.max_steps = agents::max_steps(s.max_steps);
     if let Some(id) = &s.editing {
         c.id = id.clone();
     }
@@ -3308,6 +3430,7 @@ mod card_tests {
             request_timeout_s: agents::MIN_REQUEST_TIMEOUT_S,
             reasoning_effort: String::new(),
             openai_responses: false,
+            max_steps: agents::DEFAULT_MAX_STEPS,
             problem: None,
             install: "",
         };

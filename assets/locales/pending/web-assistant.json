@@ -1,0 +1,82 @@
+{
+  "en": {
+    "ui.agent_chat_web_api_only": "Agents that are programs are desktop-only. Use an API agent in the browser.",
+    "ui.agent_failed_tools": "Failed tool commands",
+    "ui.agent_failed_tools_clear": "Clear",
+    "ui.agent_failed_tools_empty": "No failed tool commands yet.",
+    "ui.ai_max_steps": "Max steps per request",
+    "ui.ai_max_steps_hint": "How many design-changing tool steps the assistant may take for one message before Continue opens another batch (5–200).",
+    "ui.agent_chat_step_limit": "The agent reached its step limit for this request.",
+    "ui.agent_chat_continue_steps_tip": "Ask the agent to continue with another batch of steps"
+  },
+  "de": {
+    "ui.agent_chat_web_api_only": "Agenten, die Programme sind, gibt es nur auf dem Desktop. Nutzen Sie im Browser einen API-Agenten.",
+    "ui.agent_failed_tools": "Fehlgeschlagene Werkzeugbefehle",
+    "ui.agent_failed_tools_clear": "Leeren",
+    "ui.agent_failed_tools_empty": "Noch keine fehlgeschlagenen Werkzeugbefehle.",
+    "ui.ai_max_steps": "Max. Schritte pro Anfrage",
+    "ui.ai_max_steps_hint": "Wie viele konstruktionsändernde Werkzeugschritte der Assistent für eine Nachricht machen darf, bevor Weiter einen neuen Block öffnet (5–200).",
+    "ui.agent_chat_step_limit": "Der Agent hat die Schrittgrenze für diese Anfrage erreicht.",
+    "ui.agent_chat_continue_steps_tip": "Den Agenten mit einem weiteren Block von Schritten fortsetzen lassen"
+  },
+  "ja": {
+    "ui.agent_chat_web_api_only": "プログラムとして動くエージェントはデスクトップ専用です。ブラウザでは API エージェントを使ってください。",
+    "ui.agent_failed_tools": "失敗したツールコマンド",
+    "ui.agent_failed_tools_clear": "消去",
+    "ui.agent_failed_tools_empty": "失敗したツールコマンドはまだありません。",
+    "ui.ai_max_steps": "リクエストあたりの最大ステップ数",
+    "ui.ai_max_steps_hint": "1つのメッセージでアシスタントが実行できる設計変更ツールのステップ数。上限に達すると続行で次のまとまりを開きます（5～200）。",
+    "ui.agent_chat_step_limit": "エージェントはこのリクエストのステップ上限に達しました。",
+    "ui.agent_chat_continue_steps_tip": "次のステップまとまりでエージェントを続行する"
+  },
+  "zh": {
+    "ui.agent_chat_web_api_only": "作为程序运行的智能体仅限桌面端。请在浏览器中使用 API 智能体。",
+    "ui.agent_failed_tools": "失败的工具命令",
+    "ui.agent_failed_tools_clear": "清除",
+    "ui.agent_failed_tools_empty": "尚无失败的工具命令。",
+    "ui.ai_max_steps": "每次请求的最大步骤数",
+    "ui.ai_max_steps_hint": "助手在一条消息中可执行的设计更改工具步骤数；达到上限后，点继续可再开一批（5–200）。",
+    "ui.agent_chat_step_limit": "智能体已达到本次请求的步骤上限。",
+    "ui.agent_chat_continue_steps_tip": "让智能体继续下一批步骤"
+  },
+  "ar": {
+    "ui.agent_chat_web_api_only": "الوكلاء الذين هم برامج متاحون على سطح المكتب فقط. استخدم وكيل API في المتصفح.",
+    "ui.agent_failed_tools": "أوامر الأدوات الفاشلة",
+    "ui.agent_failed_tools_clear": "مسح",
+    "ui.agent_failed_tools_empty": "لا توجد أوامر أدوات فاشلة بعد.",
+    "ui.ai_max_steps": "أقصى خطوات لكل طلب",
+    "ui.ai_max_steps_hint": "عدد خطوات أدوات تغيير التصميم التي يمكن للمساعد تنفيذها لرسالة واحدة قبل أن يفتح متابعة دفعة أخرى (5–200).",
+    "ui.agent_chat_step_limit": "وصل الوكيل إلى حد الخطوات لهذا الطلب.",
+    "ui.agent_chat_continue_steps_tip": "اطلب من الوكيل المتابعة بدفعة أخرى من الخطوات"
+  },
+  "he": {
+    "ui.agent_chat_web_api_only": "סוכנים שהם תוכניות זמינים רק בשולחן העבודה. השתמשו בסוכן API בדפדפן.",
+    "ui.agent_failed_tools": "פקודות כלי שנכשלו",
+    "ui.agent_failed_tools_clear": "נקה",
+    "ui.agent_failed_tools_empty": "עדיין אין פקודות כלי שנכשלו.",
+    "ui.ai_max_steps": "מספר צעדים מרבי לבקשה",
+    "ui.ai_max_steps_hint": "כמה צעדי כלי לשינוי עיצוב העוזר רשאי לבצע להודעה אחת לפני ש«המשך» פותח מנה נוספת (5–200).",
+    "ui.agent_chat_step_limit": "הסוכן הגיע למגבלת הצעדים לבקשה זו.",
+    "ui.agent_chat_continue_steps_tip": "בקשו מהסוכן להמשיך במנה נוספת של צעדים"
+  },
+  "vi": {
+    "ui.agent_chat_web_api_only": "Các tác nhân là chương trình chỉ có trên máy tính. Hãy dùng tác nhân API trong trình duyệt.",
+    "ui.agent_failed_tools": "Lệnh công cụ thất bại",
+    "ui.agent_failed_tools_clear": "Xóa",
+    "ui.agent_failed_tools_empty": "Chưa có lệnh công cụ thất bại.",
+    "ui.ai_max_steps": "Số bước tối đa mỗi yêu cầu",
+    "ui.ai_max_steps_hint": "Số bước công cụ thay đổi thiết kế trợ lý được phép làm cho một tin nhắn trước khi Tiếp tục mở đợt khác (5–200).",
+    "ui.agent_chat_step_limit": "Tác nhân đã đạt giới hạn bước cho yêu cầu này.",
+    "ui.agent_chat_continue_steps_tip": "Yêu cầu tác nhân tiếp tục với một đợt bước nữa"
+  },
+  "ko": {
+    "ui.agent_chat_web_api_only": "프로그램으로 실행되는 에이전트는 데스크톱 전용입니다. 브라우저에서는 API 에이전트를 사용하세요.",
+    "ui.agent_failed_tools": "실패한 도구 명령",
+    "ui.agent_failed_tools_clear": "지우기",
+    "ui.agent_failed_tools_empty": "실패한 도구 명령이 아직 없습니다.",
+    "ui.ai_max_steps": "요청당 최대 단계",
+    "ui.ai_max_steps_hint": "한 메시지에서 어시스턴트가 실행할 수 있는 설계 변경 도구 단계 수입니다. 한도에 도달하면 계속으로 다음 묶음을 엽니다(5–200).",
+    "ui.agent_chat_step_limit": "에이전트가 이 요청의 단계 한도에 도달했습니다.",
+    "ui.agent_chat_continue_steps_tip": "에이전트에게 다음 단계 묶음으로 계속하도록 요청"
+  }
+}

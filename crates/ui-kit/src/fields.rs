@@ -2949,7 +2949,6 @@ fn relative_number(text: &str, now: f64) -> Option<f64> {
 
 /// Growing plain-text message editor; its parent owns scrolling and Enter routing.
 /// Tokens: control_fill, form_inset, font_label. Use text_area for bounded data input.
-#[cfg(any(not(target_arch = "wasm32"), test))]
 pub fn message_field(ui: &mut Ui, id: egui::Id, value: &mut String, hint: &str) -> Response {
     let t = Tokens::get();
     let mut response = ui.add(

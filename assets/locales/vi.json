@@ -7236,7 +7236,7 @@
   "ui.agent_chat_key_in_env": "đã đặt khóa",
   "ui.agent_chat_last_missing": "Tác tử dùng gần nhất ({agent}) không còn khả dụng. Hãy chọn một tác tử rồi nhấn “Thử lại”.",
   "ui.agent_chat_left": "Trái",
-  "ui.agent_chat_limit": "AI Agent đã đạt giới hạn {limit} thay đổi cho một tin nhắn. Hãy gửi tin nhắn tiếp theo để tiếp tục.",
+  "ui.agent_chat_limit": "Tác nhân đã đạt giới hạn {limit} bước cho yêu cầu này. Nhấn Tiếp tục để mở đợt khác.",
   "ui.agent_chat_login_found": "đã tìm thấy thông tin đăng nhập",
   "ui.agent_chat_minimize": "Thu nhỏ thành thanh công cụ",
   "ui.agent_chat_mode_all": "Tất cả",
