@@ -1041,8 +1041,7 @@ impl<'a> Panel<'a> {
                 None
             };
             let gap = super::Container::new(ui.ctx(), super::Surface::Feature).gap();
-            let bottom =
-                self.bottom_limit(self.bounded_anchor(ui.ctx()).y, gap) - self.frame.inner_margin.bottomf() - self.frame.stroke.width;
+            let bottom = self.bottom_limit(self.bounded_anchor(ui.ctx()).y, gap) - self.frame.inner_margin.bottomf() - self.frame.stroke.width;
             let footer_height = if top.is_some() { 0.0 } else { t.form_footer_height };
             let diagram_height = diagram.as_ref().map_or(0.0, |(height, _)| *height);
             let gaps = if pinned { 2.0 } else { 1.0 };

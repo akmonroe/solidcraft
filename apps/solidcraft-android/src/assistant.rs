@@ -113,10 +113,7 @@ fn finish_inner(ok: bool, summary: &str, force: bool) {
         log::info!("Android: assistant finish skipped (FGS not up): ok={ok}");
         return;
     }
-    log::info!(
-        "Android: assistant finish ok={ok} force={force} was_up={was_up} summary={}",
-        summary.chars().take(80).collect::<String>()
-    );
+    log::info!("Android: assistant finish ok={ok} force={force} was_up={was_up} summary={}", summary.chars().take(80).collect::<String>());
     if let Ok(mut last) = LAST_STEP.lock() {
         last.clear();
     }

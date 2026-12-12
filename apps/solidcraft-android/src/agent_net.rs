@@ -106,20 +106,26 @@ pub fn agent_http_stream(r: &HttpRequest, on_line: &mut dyn FnMut(&str) -> bool)
     }
 }
 
-/// Default API agents on a fresh install when nothing is configured yet.
+/// Default API agents on a fresh install when nothing is configured yet. When agents are already
+/// stored, an untouched 0.58.x gtrpro seed is moved onto the logging proxy (see [`crate::agent_seed`]).
 pub fn seed_default_agents(solve: &mut solidcraft_ui_egui::SolveApp) {
+    use crate::agent_seed::{self, GTRPRO_ID};
     use solidcraft_ui_egui::agent_chat::agents::{AgentConfig, Kind};
+
     if !solve.preferences.agents.is_empty() {
+        migrate_seeded_gtrpro(&mut solve.preferences.agents);
         return;
     }
+    let gtrpro = agent_seed::gtrpro_urls();
     solve.preferences.agents.push(AgentConfig {
-        id: "gtrpro".into(),
+        id: GTRPRO_ID.into(),
         name: "gtrpro (local)".into(),
         kind: Kind::Api,
-        base_url: "http://akmonroe-gtrpro.taile42652.ts.net:8000/v1".into(),
-        alternate_base_url: "http://100.91.116.22:8000/v1".into(),
+        base_url: gtrpro.base_url.into(),
+        alternate_base_url: gtrpro.alternate_base_url.into(),
         model: "flash-next".into(),
         key: true,
+        // The proxy is HTTPS; the alternate direct endpoint is HTTP, so consent stays on.
         allow_insecure_http: true,
         ..Default::default()
     });
@@ -133,16 +139,30 @@ pub fn seed_default_agents(solve: &mut solidcraft_ui_egui::SolveApp) {
         ..Default::default()
     });
     if solve.preferences.agent_default.is_empty() {
-        solve.preferences.agent_default = "gtrpro".into();
+        solve.preferences.agent_default = GTRPRO_ID.into();
     }
     if solve.preferences.agent_chat_turn_limit == 0 {
         solve.preferences.agent_chat_turn_limit = 25;
     }
     solve.preferences.ai_features = true;
     if let Some(secrets) = &solve.services.secrets
-        && let Err(e) = secrets.set("gtrpro", "local")
+        && let Err(e) = secrets.set(GTRPRO_ID, "local")
     {
         log::warn!("Android: the local agent key was not stored: {e}");
     }
     log::info!("Android: seeded default AI assistant agents");
+}
+
+/// Move an untouched 0.58.x gtrpro seed onto the logging proxy. A user-edited agent is left alone.
+/// The direct `:8000` URL becomes the alternate so a connect failure retries there once.
+fn migrate_seeded_gtrpro(agents: &mut [solidcraft_ui_egui::agent_chat::agents::AgentConfig]) {
+    for agent in agents {
+        let Some(urls) = crate::agent_seed::migrate_gtrpro_urls(&agent.id, &agent.base_url) else {
+            continue;
+        };
+        agent.base_url = urls.base_url.into();
+        agent.alternate_base_url = urls.alternate_base_url.into();
+        agent.allow_insecure_http = true;
+        log::info!("Android: moved seeded gtrpro agent to the logging proxy");
+    }
 }

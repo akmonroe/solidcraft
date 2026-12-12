@@ -34,6 +34,8 @@ pub enum Purpose {
     SaveDesign,
     /// Where an export goes.
     Export,
+    /// A folder to remember as the place new saves go.
+    Folder,
 }
 
 /// A picker's answer: a path, or `None` when cancelled or failed.
