@@ -1274,38 +1274,58 @@ fn desktop_body(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, flow:
         child
     });
     let transcript_height = transcript_body(chat, view, transcript.as_mut().unwrap_or(&mut *ui));
-    let failed_height = failed_tools_section(chat, transcript.as_mut().unwrap_or(&mut *ui));
     let interaction_height = top_height + outcome.height;
-    let height =
-        if wide { interaction_height.max(transcript_height + failed_height) } else { interaction_height + transcript_height + failed_height };
+    let height = if wide { interaction_height.max(transcript_height) } else { interaction_height + transcript_height };
     chat.report.extent = Some((ui.layer_id(), top, height));
     finish_composer(chat, outcome);
 }
 
-/// Recent failed tool commands under the transcript, with a Clear button.
-fn failed_tools_section(chat: &mut AgentChat, ui: &mut egui::Ui) -> f32 {
-    let top = ui.cursor().top();
-    ui_kit::scope(ui, |ui| {
-        ui.horizontal(|ui| {
-            ui_kit::text(ui, tr!("ui.agent_failed_tools"), ui_kit::Text::Report("failed_tools", false));
-            if !chat.failed_tools.is_empty() && ui_kit::button(ui, tr!("ui.agent_failed_tools_clear"), ui_kit::Button::Small).clicked() {
-                chat.failed_tools.clear();
+/// Failed tool log inside the scrollable conversation: hidden when empty, collapsed by default
+/// with a count so it never sits under/over the composer.
+fn failed_tools_in_conversation(chat: &mut AgentChat, ui: &mut egui::Ui) {
+    let n = chat.failed_tools.len();
+    if n == 0 {
+        return;
+    }
+    let t = Tokens::get();
+    let id = ui.make_persistent_id("sc_agent_failed_tools");
+    let mut open = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, false);
+    let mut clear_clicked = false;
+    let head = ui.allocate_ui_with_layout(vec2(ui.available_width(), t.control_height), Layout::left_to_right(Align::Center), |ui| {
+        ui.spacing_mut().item_spacing.x = t.space_8;
+        let (chevron, _) = ui.allocate_exact_size(vec2(t.space_14, t.space_14), Sense::hover());
+        ui_kit::disclosure(ui.painter(), chevron.center(), open.is_open(), t.text_dim);
+        ui.label(RichText::new(tr!("ui.agent_failed_tools")).size(t.font_caption).color(t.text));
+        ui_kit::settings_badge(ui, &n.to_string(), false);
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if open.is_open() {
+                let clear = ui_kit::button(ui, tr!("ui.agent_failed_tools_clear"), ui_kit::Button::Small);
+                solidcraft_ui_registry::publish_handle("agent_chat:failed_tools_clear", clear.rect.center());
+                clear_clicked = clear.clicked();
             }
         });
-        if chat.failed_tools.is_empty() {
-            ui_kit::text(ui, tr!("ui.agent_failed_tools_empty"), ui_kit::Text::Hint("failed_tools_empty"));
-        } else {
-            for entry in chat.failed_tools.entries().take(12) {
-                let line = if entry.args.is_empty() {
-                    format!("{} — {}", entry.tool, entry.error)
-                } else {
-                    format!("{} ({}) — {}", entry.tool, entry.args, entry.error)
-                };
-                ui_kit::text(ui, &line, ui_kit::Text::Hint("failed_tool_row"));
-            }
+    });
+    if clear_clicked {
+        chat.failed_tools.clear();
+        return;
+    }
+    let click = ui.interact(head.response.rect, id.with("head"), Sense::click());
+    solidcraft_ui_registry::publish_handle("agent_chat:failed_tools", head.response.rect.center());
+    solidcraft_ui_registry::publish_rect("agent_chat:failed_tools", head.response.rect);
+    if click.clicked() {
+        open.toggle(ui);
+    }
+    open.show_body_unindented(ui, |ui| {
+        for entry in chat.failed_tools.entries().take(12) {
+            let line = if entry.args.is_empty() {
+                format!("{} — {}", entry.tool, entry.error)
+            } else {
+                format!("{} ({}) — {}", entry.tool, entry.args, entry.error)
+            };
+            ui_kit::text(ui, &line, ui_kit::Text::Hint("failed_tool_row"));
         }
     });
-    ui.cursor().top() - top
+    open.store(ui.ctx());
 }
 
 fn new_chat_confirmation(chat: &mut AgentChat, ui: &mut egui::Ui) {
@@ -3169,6 +3189,7 @@ fn conversation(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, room:
             }
         });
     }
+    failed_tools_in_conversation(chat, ui);
     // While the agent works with no tool running, how long since it last said or did something
     // (a running tool's card counts for itself).
     if let Some(heard) = chat.heard_at()
@@ -4184,6 +4205,49 @@ mod tests {
         }
         assert_eq!(app.agent_chat.actions, [PanelAction::AddAgent], "the setup button opens Add agent");
         assert_eq!(app.agent_chat.input, "Make a plate");
+    }
+
+    /// Failed-tool log is hidden when empty; with entries it sits inside the conversation and
+    /// never covers the composer (phone portrait / narrow web).
+    #[test]
+    fn failed_tools_stay_inside_conversation_above_the_composer() {
+        let ctx = crate::fonts::test_context();
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+        app.agent_chat.state = Some(State::Ready);
+        let sizes = [vec2(390.0, 844.0), vec2(1080.0, 2400.0), vec2(844.0, 390.0), vec2(1024.0, 768.0)];
+        for size in sizes {
+            solidcraft_ui_registry::clear_handles();
+            let screen = Rect::from_min_size(egui::Pos2::ZERO, size);
+            let input = egui::RawInput { screen_rect: Some(screen), focused: true, events: Vec::new(), ..Default::default() };
+            let prefs = AgentPanelPrefs::read(&app.preferences);
+            let view = PanelView::of(&mut app, &ctx);
+            let mut output = ctx.run_ui(input, |ui| {
+                ui_kit::scope(ui, |ui| desktop_body(&mut app.agent_chat, &view, ui, Flow::Tall, &prefs));
+            });
+            output.textures_delta.clear();
+            assert!(solidcraft_ui_registry::rect_of("agent_chat:failed_tools").is_none(), "empty log stays hidden at {size:?}");
+            let composer = solidcraft_ui_registry::rect_of("agent_chat:composer_box").expect("composer");
+            assert!(composer.is_positive(), "composer drawn at {size:?}");
+        }
+
+        app.agent_chat.failed_tools.record("solid.box", "{}", "denied");
+        for size in sizes {
+            solidcraft_ui_registry::clear_handles();
+            let screen = Rect::from_min_size(egui::Pos2::ZERO, size);
+            let input = egui::RawInput { screen_rect: Some(screen), focused: true, events: Vec::new(), ..Default::default() };
+            let prefs = AgentPanelPrefs::read(&app.preferences);
+            let view = PanelView::of(&mut app, &ctx);
+            let mut output = ctx.run_ui(input, |ui| {
+                ui_kit::scope(ui, |ui| desktop_body(&mut app.agent_chat, &view, ui, Flow::Tall, &prefs));
+            });
+            output.textures_delta.clear();
+            let failed = solidcraft_ui_registry::rect_of("agent_chat:failed_tools").expect("collapsed failed-tools row");
+            let conversation = solidcraft_ui_registry::rect_of("agent_chat:conversation").expect("conversation");
+            let composer = solidcraft_ui_registry::rect_of("agent_chat:composer_box").expect("composer");
+            assert!(conversation.contains_rect(failed) || conversation.intersects(failed), "failed tools in conversation at {size:?}: {failed:?} vs {conversation:?}");
+            assert!(failed.bottom() <= composer.top() + 0.5, "failed tools must not cover composer at {size:?}: {failed:?} vs {composer:?}");
+            assert!(solidcraft_ui_registry::handle_at("agent_chat:failed_tools_clear").is_none(), "Clear stays hidden while collapsed at {size:?}");
+        }
     }
 
     /// The button that continues a task the agent could not finish asks the host to continue it

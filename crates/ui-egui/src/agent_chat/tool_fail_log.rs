@@ -148,9 +148,24 @@ mod tests {
         }
         assert_eq!(log.len(), CAP);
         assert_eq!(log.entries().next().map(|e| e.tool.as_str()), Some("tool-249"));
+        assert_eq!(store.load().unwrap().len(), CAP, "cap is persisted");
         log.clear();
         assert!(log.is_empty());
-        assert!(store.load().unwrap().is_empty());
+        assert!(store.load().unwrap().is_empty(), "clear wipes the persisted copy");
+    }
+
+    #[test]
+    fn a_restart_reloads_the_persisted_log_newest_first() {
+        let store = Arc::new(Mem(Mutex::new(Vec::new())));
+        {
+            let mut log = FailedToolLog::with_store(Some(store.clone()));
+            log.record("a", "{}", "one");
+            log.record("b", "{}", "two");
+        }
+        let reloaded = FailedToolLog::with_store(Some(store));
+        assert_eq!(reloaded.len(), 2);
+        let tools: Vec<_> = reloaded.entries().map(|e| e.tool.as_str()).collect();
+        assert_eq!(tools, ["b", "a"], "newest first after reload");
     }
 
     #[test]
