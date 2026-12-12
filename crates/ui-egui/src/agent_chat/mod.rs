@@ -944,6 +944,9 @@ impl AgentChat {
         std::mem::swap(&mut self.connect_at_start, &mut other.connect_at_start);
         // A sign-in proven in one tab holds for that agent in every tab (#9293).
         std::mem::swap(&mut self.login_results, &mut other.login_results);
+        // Failed-tool log is window-scoped (Android file / web localStorage): keep the store and
+        // entries with the window so a tab switch cannot drop persistence.
+        std::mem::swap(&mut self.failed_tools, &mut other.failed_tools);
         #[cfg(not(target_arch = "wasm32"))]
         {
             std::mem::swap(&mut self.detection, &mut other.detection);

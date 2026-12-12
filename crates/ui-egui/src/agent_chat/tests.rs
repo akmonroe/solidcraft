@@ -9640,6 +9640,32 @@ fn the_done_mark_travels_with_the_conversation() {
 }
 
 #[test]
+fn failed_tools_stay_on_the_window_across_document_swaps() {
+    use crate::agent_chat::tool_fail_log::{FailedToolLog, MapStore, WEB_STORAGE_KEY};
+    use std::sync::Arc;
+
+    let store = Arc::new(MapStore::new(WEB_STORAGE_KEY));
+    let mut window = chat();
+    window.failed_tools = FailedToolLog::with_store(Some(store.clone()));
+    window.failed_tools.record("solid.box", "{}", "denied");
+    assert_eq!(window.failed_tools.len(), 1);
+    assert!(store.get(WEB_STORAGE_KEY).is_some());
+
+    let mut tab = chat();
+    window.swap_document(&mut tab);
+    assert_eq!(window.failed_tools.len(), 1, "failed-tools stay with the window");
+    assert!(tab.failed_tools.is_empty(), "the parked tab does not take the log");
+    window.failed_tools.record("call_command", "{}", "boom");
+    assert_eq!(window.failed_tools.len(), 2);
+    assert!(store.get(WEB_STORAGE_KEY).is_some_and(|raw| raw.contains("call_command")), "append still persists after a swap");
+
+    window.swap_document(&mut AgentChat::default());
+    assert_eq!(window.failed_tools.len(), 2, "swapping with Default keeps the window log");
+    window.failed_tools.clear();
+    assert_eq!(store.get(WEB_STORAGE_KEY).as_deref(), Some("[]"));
+}
+
+#[test]
 fn a_shared_conversation_marks_only_the_shown_tab() {
     let (mut app, _script, _ctx) = app_with_script();
     app.preferences.agent_shared_session = true;

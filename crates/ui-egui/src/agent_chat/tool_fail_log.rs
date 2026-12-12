@@ -10,6 +10,9 @@ use serde_json::Value;
 /// Most failed tool calls kept in the log.
 pub const CAP: usize = 200;
 
+/// Web localStorage key for the failed-tool log (`apps/solidcraft-web`).
+pub const WEB_STORAGE_KEY: &str = "solidcraft.agent.failed-tools";
+
 /// One failed tool call the Assistant can show again.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FailedToolEntry {
@@ -21,6 +24,19 @@ pub struct FailedToolEntry {
     pub args: String,
     /// Error text shown to the user.
     pub error: String,
+}
+
+/// Serialize the log for a JSON file or localStorage value.
+pub fn entries_to_json(entries: &[FailedToolEntry]) -> Result<String, String> {
+    serde_json::to_string(entries).map_err(|e| e.to_string())
+}
+
+/// Parse a JSON file or localStorage value into log entries.
+pub fn entries_from_json(raw: &str) -> Result<Vec<FailedToolEntry>, String> {
+    if raw.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    serde_json::from_str(raw).map_err(|e| e.to_string())
 }
 
 /// Host storage for the failed-tool log.
@@ -88,6 +104,76 @@ impl FailedToolLog {
         if let Err(e) = store.save(&snapshot) {
             log::warn!("failed-tool log could not be saved: {e}");
         }
+    }
+}
+
+/// Atomic JSON file store used on Android (`files/.config/solidcraft/agent-failed-tools.json`).
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Debug)]
+pub struct JsonFileStore {
+    path: std::path::PathBuf,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl JsonFileStore {
+    pub fn new(path: std::path::PathBuf) -> JsonFileStore {
+        JsonFileStore { path }
+    }
+
+    pub fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl FailedToolStore for JsonFileStore {
+    fn load(&self) -> Result<Vec<FailedToolEntry>, String> {
+        if !self.path.is_file() {
+            return Ok(Vec::new());
+        }
+        let raw = std::fs::read_to_string(&self.path).map_err(|e| e.to_string())?;
+        entries_from_json(&raw)
+    }
+
+    fn save(&self, entries: &[FailedToolEntry]) -> Result<(), String> {
+        if let Some(parent) = self.path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let raw = entries_to_json(entries)?;
+        // Write beside the file then rename, so a crash mid-write never leaves a half file.
+        let tmp = self.path.with_extension("json.tmp");
+        std::fs::write(&tmp, raw.as_bytes()).map_err(|e| e.to_string())?;
+        std::fs::rename(&tmp, &self.path).map_err(|e| e.to_string())
+    }
+}
+
+/// In-memory stand-in for web localStorage (same key and JSON shape as the browser store).
+#[derive(Default)]
+pub struct MapStore {
+    key: String,
+    map: std::sync::Mutex<std::collections::HashMap<String, String>>,
+}
+
+impl MapStore {
+    pub fn new(key: impl Into<String>) -> MapStore {
+        MapStore { key: key.into(), map: std::sync::Mutex::new(std::collections::HashMap::new()) }
+    }
+
+    pub fn get(&self, key: &str) -> Option<String> {
+        self.map.lock().ok()?.get(key).cloned()
+    }
+}
+
+impl FailedToolStore for MapStore {
+    fn load(&self) -> Result<Vec<FailedToolEntry>, String> {
+        let raw = self.map.lock().map_err(|e| e.to_string())?.get(&self.key).cloned().unwrap_or_default();
+        entries_from_json(&raw)
+    }
+
+    fn save(&self, entries: &[FailedToolEntry]) -> Result<(), String> {
+        let raw = entries_to_json(entries)?;
+        self.map.lock().map_err(|e| e.to_string())?.insert(self.key.clone(), raw);
+        Ok(())
     }
 }
 
@@ -171,5 +257,50 @@ mod tests {
     #[test]
     fn args_summary_prefers_command_id() {
         assert_eq!(summarize_args(&json!({"id": "solid.box", "params": {"length": 10}})), "solid.box {\"length\":10}");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn android_json_file_round_trips_append_clear_and_reload() {
+        let dir = std::env::temp_dir().join(format!("sc-failed-tools-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join(".config").join("solidcraft").join("agent-failed-tools.json");
+        let store = Arc::new(JsonFileStore::new(path.clone()));
+        {
+            let mut log = FailedToolLog::with_store(Some(store.clone()));
+            log.record("solid.box", "{}", "denied");
+            log.record("call_command", "solid.extrude", "timeout");
+            assert!(path.is_file(), "append creates {path:?}");
+            let raw = std::fs::read_to_string(&path).expect("read");
+            assert!(raw.contains("solid.box") && raw.contains("call_command"), "{raw}");
+        }
+        let reloaded = FailedToolLog::with_store(Some(store.clone()));
+        assert_eq!(reloaded.len(), 2);
+        let tools: Vec<_> = reloaded.entries().map(|e| e.tool.as_str()).collect();
+        assert_eq!(tools, ["call_command", "solid.box"]);
+        let mut log = FailedToolLog::with_store(Some(store));
+        log.clear();
+        assert_eq!(std::fs::read_to_string(&path).unwrap().trim(), "[]");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn web_local_storage_json_round_trips_on_the_same_key() {
+        let store = Arc::new(MapStore::new(WEB_STORAGE_KEY));
+        {
+            let mut log = FailedToolLog::with_store(Some(store.clone()));
+            log.record("a", "{}", "one");
+            log.record("b", "{}", "two");
+            let raw = store.get(WEB_STORAGE_KEY).expect("saved under the web key");
+            assert_eq!(WEB_STORAGE_KEY, "solidcraft.agent.failed-tools");
+            let parsed = entries_from_json(&raw).unwrap();
+            assert_eq!(parsed.len(), 2);
+        }
+        let reloaded = FailedToolLog::with_store(Some(store.clone()));
+        assert_eq!(reloaded.len(), 2);
+        let mut log = FailedToolLog::with_store(Some(store.clone()));
+        log.clear();
+        assert_eq!(store.get(WEB_STORAGE_KEY).as_deref(), Some("[]"));
+        assert!(FailedToolLog::with_store(Some(store)).is_empty());
     }
 }

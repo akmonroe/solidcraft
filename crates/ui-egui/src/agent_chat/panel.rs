@@ -1290,32 +1290,31 @@ fn failed_tools_in_conversation(chat: &mut AgentChat, ui: &mut egui::Ui) {
     let t = Tokens::get();
     let id = ui.make_persistent_id("sc_agent_failed_tools");
     let mut open = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, false);
-    let mut clear_clicked = false;
+    // Header is toggle-only: Clear lives in the body so its tap cannot collapse the section.
     let head = ui.allocate_ui_with_layout(vec2(ui.available_width(), t.control_height), Layout::left_to_right(Align::Center), |ui| {
         ui.spacing_mut().item_spacing.x = t.space_8;
         let (chevron, _) = ui.allocate_exact_size(vec2(t.space_14, t.space_14), Sense::hover());
         ui_kit::disclosure(ui.painter(), chevron.center(), open.is_open(), t.text_dim);
         ui.label(RichText::new(tr!("ui.agent_failed_tools")).size(t.font_caption).color(t.text));
         ui_kit::settings_badge(ui, &n.to_string(), false);
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if open.is_open() {
-                let clear = ui_kit::button(ui, tr!("ui.agent_failed_tools_clear"), ui_kit::Button::Small);
-                solidcraft_ui_registry::publish_handle("agent_chat:failed_tools_clear", clear.rect.center());
-                clear_clicked = clear.clicked();
-            }
-        });
     });
-    if clear_clicked {
-        chat.failed_tools.clear();
-        return;
-    }
     let click = ui.interact(head.response.rect, id.with("head"), Sense::click());
     solidcraft_ui_registry::publish_handle("agent_chat:failed_tools", head.response.rect.center());
     solidcraft_ui_registry::publish_rect("agent_chat:failed_tools", head.response.rect);
     if click.clicked() {
         open.toggle(ui);
     }
+    let mut clear_clicked = false;
     open.show_body_unindented(ui, |ui| {
+        ui.horizontal(|ui| {
+            let clear = ui_kit::button(ui, tr!("ui.agent_failed_tools_clear"), ui_kit::Button::Small);
+            solidcraft_ui_registry::publish_handle("agent_chat:failed_tools_clear", clear.rect.center());
+            solidcraft_ui_registry::publish_rect("agent_chat:failed_tools_clear", clear.rect);
+            clear_clicked = clear.clicked();
+        });
+        if clear_clicked {
+            return;
+        }
         for entry in chat.failed_tools.entries().take(12) {
             let line = if entry.args.is_empty() {
                 format!("{} — {}", entry.tool, entry.error)
@@ -1326,6 +1325,9 @@ fn failed_tools_in_conversation(chat: &mut AgentChat, ui: &mut egui::Ui) {
         }
     });
     open.store(ui.ctx());
+    if clear_clicked {
+        chat.failed_tools.clear();
+    }
 }
 
 fn new_chat_confirmation(chat: &mut AgentChat, ui: &mut egui::Ui) {
@@ -4205,6 +4207,47 @@ mod tests {
         }
         assert_eq!(app.agent_chat.actions, [PanelAction::AddAgent], "the setup button opens Add agent");
         assert_eq!(app.agent_chat.input, "Make a plate");
+    }
+
+    /// Clear empties the in-memory log (and its store) without the header toggle eating the tap.
+    #[test]
+    fn failed_tools_clear_empties_the_log_without_only_collapsing() {
+        use crate::agent_chat::tool_fail_log::{FailedToolLog, MapStore, WEB_STORAGE_KEY};
+        use std::sync::Arc;
+
+        let ctx = crate::fonts::test_context();
+        let store = Arc::new(MapStore::new(WEB_STORAGE_KEY));
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+        app.agent_chat.state = Some(State::Ready);
+        app.agent_chat.failed_tools = FailedToolLog::with_store(Some(store.clone()));
+        app.agent_chat.failed_tools.record("a", "{}", "one");
+        app.agent_chat.failed_tools.record("b", "{}", "two");
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(390.0, 844.0));
+        let frame = |app: &mut SolveApp, events: Vec<egui::Event>| {
+            solidcraft_ui_registry::clear_handles();
+            let input = egui::RawInput { screen_rect: Some(screen), focused: true, events, ..Default::default() };
+            let prefs = AgentPanelPrefs::read(&app.preferences);
+            let view = PanelView::of(app, &ctx);
+            let mut output = ctx.run_ui(input, |ui| {
+                ui_kit::scope(ui, |ui| desktop_body(&mut app.agent_chat, &view, ui, Flow::Tall, &prefs));
+            });
+            output.textures_delta.clear();
+        };
+        frame(&mut app, Vec::new());
+        let head = solidcraft_ui_registry::handle_at("agent_chat:failed_tools").expect("collapsed row");
+        for pressed in [true, false] {
+            frame(&mut app, crate::test_support::pointer(head, pressed));
+        }
+        assert_eq!(app.agent_chat.failed_tools.len(), 2, "expand does not clear");
+        frame(&mut app, Vec::new());
+        let clear = solidcraft_ui_registry::handle_at("agent_chat:failed_tools_clear").expect("Clear in the open body");
+        for pressed in [true, false] {
+            frame(&mut app, crate::test_support::pointer(clear, pressed));
+        }
+        assert!(app.agent_chat.failed_tools.is_empty(), "Clear empties the in-memory log");
+        assert_eq!(store.get(WEB_STORAGE_KEY).as_deref(), Some("[]"), "Clear wipes the persisted copy");
+        frame(&mut app, Vec::new());
+        assert!(solidcraft_ui_registry::rect_of("agent_chat:failed_tools").is_none(), "empty log stays hidden");
     }
 
     /// Failed-tool log is hidden when empty; with entries it sits inside the conversation and

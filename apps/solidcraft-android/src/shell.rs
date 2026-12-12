@@ -986,6 +986,7 @@ impl Shell {
 fn services(docs: &Rc<RefCell<Documents>>, settings: &Path) -> Services {
     let (open, save, folder) = (docs.clone(), docs.clone(), docs.clone());
     let secrets = std::sync::Arc::new(crate::agent_net::FileSecrets::new(settings.join("agent-keys.json")));
+    // Persists under files/.config/solidcraft/agent-failed-tools.json (same folder as agent-keys.json).
     let failed_tool_log = std::sync::Arc::new(crate::agent_net::FileFailedTools::new(settings.join("agent-failed-tools.json")));
     Services {
         pick_open: Some(Box::new(move |filters: &[OpenFilter]| open.borrow_mut().pick_open(filters))),

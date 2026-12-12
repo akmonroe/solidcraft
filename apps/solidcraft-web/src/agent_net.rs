@@ -10,7 +10,7 @@ use js_sys::{Reflect, Uint8Array};
 use solidcraft_ui_egui::SolveApp;
 use solidcraft_ui_egui::agent_chat::agents::{AgentConfig, Kind};
 use solidcraft_ui_egui::agent_chat::backend::{HttpRequest, HttpStreamResponse, Secrets};
-use solidcraft_ui_egui::agent_chat::tool_fail_log::{FailedToolEntry, FailedToolStore};
+use solidcraft_ui_egui::agent_chat::tool_fail_log::{self, FailedToolEntry, FailedToolStore, WEB_STORAGE_KEY};
 use wasm_bindgen::JsCast as _;
 use wasm_bindgen::JsValue;
 use wasm_bindgen_futures::{JsFuture, spawn_local};
@@ -19,7 +19,6 @@ use crate::files::err;
 use crate::tickets::BrowserSecrets;
 
 const GTRPRO_WEB_ID: &str = "gtrpro-web";
-const FAILED_TOOLS_KEY: &str = "solidcraft.agent.failed-tools";
 
 /// Kid-friendly custom instructions for the seeded web agent.
 pub const KID_INSTRUCTIONS: &str = "\
@@ -176,16 +175,13 @@ pub struct BrowserFailedTools;
 
 impl FailedToolStore for BrowserFailedTools {
     fn load(&self) -> Result<Vec<FailedToolEntry>, String> {
-        let raw = storage()?.get_item(FAILED_TOOLS_KEY).map_err(err)?.unwrap_or_default();
-        if raw.is_empty() {
-            return Ok(Vec::new());
-        }
-        serde_json::from_str(&raw).map_err(|e| e.to_string())
+        let raw = storage()?.get_item(WEB_STORAGE_KEY).map_err(err)?.unwrap_or_default();
+        tool_fail_log::entries_from_json(&raw)
     }
 
     fn save(&self, entries: &[FailedToolEntry]) -> Result<(), String> {
-        let raw = serde_json::to_string(entries).map_err(|e| e.to_string())?;
-        storage()?.set_item(FAILED_TOOLS_KEY, &raw).map_err(err)
+        let raw = tool_fail_log::entries_to_json(entries)?;
+        storage()?.set_item(WEB_STORAGE_KEY, &raw).map_err(err)
     }
 }
 
