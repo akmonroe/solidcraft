@@ -923,12 +923,13 @@ fn file_actions_wait_for_the_user() {
 #[test]
 fn the_gate_refuses_and_limits() {
     let (mut app, tx) = app_in_a_turn();
-    assert_eq!(app.preferences.agent_chat_turn_limit, 0, "no limit by default");
-    app.preferences.agent_chat_turn_limit = 2;
+    app.preferences.agents.push(agents::AgentConfig { id: "limit-test".into(), max_steps: 5, ..Default::default() });
+    app.agent_chat.running_id = "limit-test".into();
+    assert_eq!(agents::max_steps_for(&app.preferences, "limit-test"), 5);
     let crash = ask(&tx, "engine.execute", json!({"command": "diagnostics.crash_reports", "params": {}}));
     let quit = ask(&tx, "app.quit", json!({"force": true}));
-    let ok: Vec<_> = (0..2).map(|i| ask(&tx, "engine.execute", boxed(f64::from(i) * 20.0))).collect();
-    let over = ask(&tx, "engine.execute", boxed(80.0));
+    let ok: Vec<_> = (0..5).map(|i| ask(&tx, "engine.execute", boxed(f64::from(i) * 20.0))).collect();
+    let over = ask(&tx, "engine.execute", boxed(120.0));
     let read = ask(&tx, "document.inspect", json!({}));
     frame(&mut app);
     let get = |r: Receiver<Value>| r.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
@@ -937,12 +938,42 @@ fn the_gate_refuses_and_limits() {
     for r in ok {
         assert_eq!(get(r)["ok"], true);
     }
-    assert!(get(over)["error"].as_str().is_some_and(|e| e.contains("limit of 2")));
+    assert!(get(over)["error"].as_str().is_some_and(|e| e.contains("limit of 5")));
     assert_eq!(get(read)["ok"], true, "reads go on past the limit");
+    assert!(app.agent_chat.unfinished.is_some(), "a step-limit hit waits for Continue");
+    assert!(app.agent_chat.failed_tools.entries().any(|e| e.tool == "max_steps"));
+    assert!(app.agent_chat.items.iter().any(|i| matches!(i, Item::Agent { text, .. } if text.contains("limit of 5"))));
     end_turn(&mut app);
-    let late = ask(&tx, "engine.execute", boxed(100.0));
+    let late = ask(&tx, "engine.execute", boxed(140.0));
     frame(&mut app);
     assert!(get(late)["error"].as_str().is_some_and(|e| e.contains("no message in progress")));
+}
+
+/// Hitting the per-agent step limit leaves a Continue that resumes with another batch.
+#[test]
+fn a_step_limit_can_be_continued_for_another_batch() {
+    let (mut app, script, ctx) = app_with_script();
+    app.preferences.agents.push(agents::AgentConfig { id: "steps".into(), max_steps: 5, ..Default::default() });
+    app.agent_chat.running_id = "steps".into();
+    send(&mut app, &ctx, "build a tall tower".into());
+    assert_eq!(app.agent_chat.state(), State::Busy);
+    // Simulate the gate having hit the limit during the turn.
+    if let Some(turn) = app.agent_chat.turn.as_mut() {
+        turn.limit_told = true;
+        turn.changes = 5;
+    }
+    super::on_step_limit_hit(&mut app.agent_chat, 5, "the limit of 5 steps for one request is reached");
+    script.report(Event::TurnEnded { reason: "".into() });
+    poll(&mut app, &ctx);
+    assert_eq!(app.agent_chat.state(), State::Ready);
+    assert!(app.agent_chat.unfinished.is_some());
+    assert!(app.agent_chat.step_limit_continue);
+    continue_task(&mut app);
+    assert!(app.agent_chat.unfinished.is_none());
+    assert!(!app.agent_chat.step_limit_continue);
+    assert_eq!(app.agent_chat.state(), State::Busy);
+    assert_eq!(app.agent_chat.turn.as_ref().map(|t| t.changes), Some(0), "Continue opens a fresh step budget");
+    assert_eq!(script.calls(), ["prompt: build a tall tower".to_string(), format!("prompt: {STEP_LIMIT_CONTINUE_NOTE}\n\nbuild a tall tower")]);
 }
 
 #[test]

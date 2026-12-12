@@ -726,6 +726,8 @@ pub struct AgentChat {
     /// The task of a turn the agent could not finish (the provider's usage limit, or any other
     /// error): it waits to be continued, with its files, when the agent can work again (#16318).
     unfinished: Option<(String, bool, Option<usize>, Vec<attach::Attachment>)>,
+    /// When true, [`continue_task`] uses the step-limit continue note instead of the generic one.
+    step_limit_continue: bool,
     /// Files for the next message (pictures, text files, imported parts), shown as chips.
     pub(crate) attachments: Vec<attach::Attachment>,
     /// Pictures pasted so far, to name the next one.
@@ -1561,10 +1563,12 @@ impl AgentChat {
                 if !self.stopped && !matches!(reason.as_str(), "cancelled" | "error" | "auth") {
                     self.unread_done = true;
                 }
-                // A turn the agent could not finish (the provider's usage limit, or any other
-                // error) keeps its task: the user can continue it when the agent can work again.
-                if reason == "error" {
+                // A turn the agent could not finish (the provider's usage limit, the step limit,
+                // or any other error) keeps its task: the user can continue it when ready.
+                let step_limit = self.turn.as_ref().is_some_and(|t| t.limit_told);
+                if reason == "error" || step_limit {
                     self.unfinished = self.last.clone();
+                    self.step_limit_continue = step_limit && reason != "error";
                 }
                 match reason.as_str() {
                     "" | "auth" | "error" => {}
@@ -2518,6 +2522,9 @@ const MAX_BY_PATH: usize = 1000;
 /// Said to the agent before a task it could not finish, so it goes on with it instead of
 /// starting again.
 const CONTINUE_NOTE: &str = "[The previous attempt was cut short before it finished. Continue the task from where it stopped.]";
+/// Said when Continue resumes after the per-request step limit.
+const STEP_LIMIT_CONTINUE_NOTE: &str =
+    "[You reached the max steps for the previous request. Continue the CAD work from where you stopped; you have another batch of steps.]";
 /// Most names one list of [`changed_note`] carries; the rest are counted.
 const CHANGED_ITEMS: usize = 12;
 /// Most diff lines shown on one Undo card; extra changes fold into a trailing "+N more" line.
@@ -3204,9 +3211,9 @@ pub fn send_now(app: &mut SolveApp, ctx: &egui::Context) {
     }
 }
 
-/// Continue the task the agent could not finish (the provider's usage limit, or any other
-/// error): it goes again, with a note that says it was cut short. The conversation does not
-/// repeat it: the task is the one that is already there.
+/// Continue the task the agent could not finish (the provider's usage limit, the step limit, or
+/// any other error): it goes again, with a note that says it was cut short. The conversation does
+/// not repeat it: the task is the one that is already there.
 pub fn continue_task(app: &mut SolveApp) {
     if app.agent_chat.state() != State::Ready {
         return;
@@ -3214,10 +3221,12 @@ pub fn continue_task(app: &mut SolveApp) {
     let Some((text, image, at, files)) = app.agent_chat.unfinished.take() else {
         return;
     };
+    let note = if app.agent_chat.step_limit_continue { Some(STEP_LIMIT_CONTINUE_NOTE) } else { Some(CONTINUE_NOTE) };
+    app.agent_chat.step_limit_continue = false;
     // The task's place in the conversation is where its picture is kept: it is only still there
     // when the conversation has not changed since.
     let at = at.filter(|&at| matches!(app.agent_chat.items.get(at), Some(Item::User { .. })));
-    start_turn_with(app, text, image, at, files, Some(CONTINUE_NOTE));
+    start_turn_with(app, text, image, at, files, note);
 }
 /// New chat: stop what runs (as Stop does), clear the conversation and the queue, and start a
 /// fresh session with the selected agent; the agent and its mode stay, the design's undo
@@ -3264,6 +3273,7 @@ pub fn new_chat(app: &mut SolveApp) {
     chat.queued = None;
     chat.last = None;
     chat.unfinished = None;
+    chat.step_limit_continue = false;
     chat.steering = false;
     chat.stopped = false;
     chat.unread_done = false;
@@ -4092,9 +4102,9 @@ fn apply_hole_review(app: &mut SolveApp, id: u64) {
     if !matches!(hole_review_state(app), Some(Ok(true))) {
         return;
     }
-    let limit = app.preferences.agent_chat_turn_limit;
+    let limit = agents::max_steps_for(&app.preferences, &app.agent_chat.running_id);
     let Some(turn) = app.agent_chat.turn.as_mut() else { return };
-    if limit > 0 && turn.changes >= limit.clamp(1, 1000) {
+    if turn.changes >= limit {
         approve_with(app, id, false, "this message reached its limit on design changes");
         return;
     }
@@ -4177,6 +4187,20 @@ fn toggle_model_changes(app: &mut SolveApp, index: usize) {
     };
 }
 
+/// First time a turn hits its max-steps cap: notice, transcript note for the proxy, failed-tool log,
+/// and mark the task so Continue can open another batch when the turn ends.
+fn on_step_limit_hit(chat: &mut AgentChat, limit: u32, err: &str) {
+    let notice = tr!("ui.agent_chat_limit", limit = &limit.to_string());
+    chat.notice(notice.clone(), false);
+    // Proxy-visible assistant note in the conversation transcript.
+    chat.push(Item::Agent { thought: false, text: format!("{notice}\n") });
+    chat.failed_tools.record("max_steps", format!("limit={limit}"), err);
+    chat.step_limit_continue = true;
+    if chat.unfinished.is_none() {
+        chat.unfinished = chat.last.clone();
+    }
+}
+
 /// The requests the agent's tools sent through the chat's endpoint: each one passes the gate.
 fn pump_tools(app: &mut SolveApp) {
     if let Some(tab) = app.agent_chat.target_tab().filter(|tab| *tab != app.docs.current_tab()) {
@@ -4210,8 +4234,8 @@ fn pump_tools_for(
     foreground: bool,
 ) {
     let Some(rx) = chat.tools_rx.take() else { return };
-    let configured = preferences.agent_chat_turn_limit;
-    let limit = if configured == 0 { u32::MAX } else { configured.clamp(1, 1000) };
+    // Per-agent max steps (default 60, range 5–200). Continue opens another batch when hit.
+    let limit = agents::max_steps_for(preferences, &chat.running_id);
     // The organization's permissions, when its policy sets them (see `agents::mode_in_force`).
     let policy_mode = policy.locks("ai_permissions").then_some(preferences.ai_permissions);
     for mut req in rx.try_iter().take(64) {
@@ -4314,9 +4338,11 @@ fn pump_tools_for(
                     if turn.changes >= limit {
                         let first = !turn.limit_told;
                         turn.limit_told = true;
-                        refuse(req, format!("the limit of {limit} changes for one message is reached: tell the user what is left to do"));
+                        let err =
+                            format!("the limit of {limit} steps for one request is reached: tell the user what is left, then wait for Continue");
+                        refuse(req, err.clone());
                         if first {
-                            chat.notice(tr!("ui.agent_chat_limit", limit = &limit.to_string()), false);
+                            on_step_limit_hit(chat, limit, &err);
                         }
                         continue;
                     }

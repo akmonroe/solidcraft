@@ -160,6 +160,7 @@ pub fn seed_default_agents(solve: &mut solidcraft_ui_egui::SolveApp) {
         key: true,
         // The proxy is HTTPS; the alternate direct endpoint is HTTP, so consent stays on.
         allow_insecure_http: true,
+        max_steps: solidcraft_ui_egui::agent_chat::agents::DEFAULT_MAX_STEPS,
         ..Default::default()
     });
     solve.preferences.agents.push(AgentConfig {
@@ -169,13 +170,11 @@ pub fn seed_default_agents(solve: &mut solidcraft_ui_egui::SolveApp) {
         base_url: "https://api.openai.com/v1".into(),
         model: "gpt-4o".into(),
         key: true,
+        max_steps: solidcraft_ui_egui::agent_chat::agents::DEFAULT_MAX_STEPS,
         ..Default::default()
     });
     if solve.preferences.agent_default.is_empty() {
         solve.preferences.agent_default = GTRPRO_ID.into();
-    }
-    if solve.preferences.agent_chat_turn_limit == 0 {
-        solve.preferences.agent_chat_turn_limit = 25;
     }
     solve.preferences.ai_features = true;
     if let Some(secrets) = &solve.services.secrets

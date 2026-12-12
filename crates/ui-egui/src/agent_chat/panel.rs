@@ -316,7 +316,7 @@ impl PanelView {
             permission,
             selected: selected_count(app),
             dialog_open: app.dialog.is_some(),
-            turn_limit: app.preferences.agent_chat_turn_limit,
+            turn_limit: agents::max_steps_for(&app.preferences, app.agent_chat.running_id.as_str()),
             thinking_folded: app.preferences.agent_thinking_folded,
             model_warning: settings::model_warning(app),
             toggle_keys: crate::keymap::keys(app, "ui.assistant"),
@@ -3155,13 +3155,14 @@ fn conversation(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, room:
         }
         took_line(ui, &stamp);
     }
-    // A task the agent could not finish (the provider's usage limit, or any other error) waits
-    // to be continued (#16318).
+    // A task the agent could not finish (the provider's usage limit, the step limit, or any other
+    // error) waits to be continued (#16318).
     if chat.unfinished.is_some() && chat.state() == State::Ready {
         ui.horizontal(|ui| {
-            ui.label(RichText::new(tr!("ui.agent_chat_interrupted")).color(t.text_dim).size(t.font_small));
-            let b =
-                ui_kit::button(ui, tr!("ui.agent_chat_continue"), ui_kit::Button::Normal).backing_on_hover_text(tr!("ui.agent_chat_continue_tip"));
+            let label = if chat.step_limit_continue { tr!("ui.agent_chat_step_limit") } else { tr!("ui.agent_chat_interrupted") };
+            ui.label(RichText::new(label).color(t.text_dim).size(t.font_small));
+            let tip = if chat.step_limit_continue { tr!("ui.agent_chat_continue_steps_tip") } else { tr!("ui.agent_chat_continue_tip") };
+            let b = ui_kit::button(ui, tr!("ui.agent_chat_continue"), ui_kit::Button::Normal).backing_on_hover_text(tip);
             solidcraft_ui_registry::publish_handle("agent_chat:continue", b.rect.center());
             if b.clicked() {
                 chat.actions.push(PanelAction::Continue);

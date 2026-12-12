@@ -213,13 +213,11 @@ pub fn seed_default_agents(solve: &mut SolveApp) {
         model: "flash-next".into(),
         key: false,
         allow_insecure_http: true,
+        max_steps: solidcraft_ui_egui::agent_chat::agents::DEFAULT_MAX_STEPS,
         ..Default::default()
     });
     if solve.preferences.agent_default.is_empty() {
         solve.preferences.agent_default = GTRPRO_WEB_ID.into();
-    }
-    if solve.preferences.agent_chat_turn_limit == 0 {
-        solve.preferences.agent_chat_turn_limit = 25;
     }
     if solve.preferences.agent_instructions.trim().is_empty() {
         solve.preferences.agent_instructions = KID_INSTRUCTIONS.into();

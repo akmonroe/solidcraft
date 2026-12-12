@@ -7236,7 +7236,7 @@
   "ui.agent_chat_key_in_env": "المفتاح مضبوط",
   "ui.agent_chat_last_missing": "الوكيل المستخدم آخر مرة ({agent}) لم يعد متاحًا. اختر وكيلًا، ثم اضغط «إعادة المحاولة».",
   "ui.agent_chat_left": "يسار",
-  "ui.agent_chat_limit": "بلغ الوكيل حد {limit} تغييرات للرسالة الواحدة. أرسل رسالة أخرى ليتابع.",
+  "ui.agent_chat_limit": "وصل الوكيل إلى حد {limit} خطوة لهذا الطلب. اضغط متابعة لدفعة أخرى.",
   "ui.agent_chat_login_found": "تم العثور على تسجيل دخول",
   "ui.agent_chat_minimize": "تصغير إلى شريط",
   "ui.agent_chat_mode_all": "الكل",
