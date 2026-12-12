@@ -9662,7 +9662,7 @@ fn failed_tools_stay_on_the_window_across_document_swaps() {
     window.swap_document(&mut AgentChat::default());
     assert_eq!(window.failed_tools.len(), 2, "swapping with Default keeps the window log");
     window.failed_tools.clear();
-    assert_eq!(store.get(WEB_STORAGE_KEY).as_deref(), Some("[]"));
+    assert!(store.get(WEB_STORAGE_KEY).is_none(), "clear removes the persisted key");
 }
 
 #[test]

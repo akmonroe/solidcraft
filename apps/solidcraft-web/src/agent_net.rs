@@ -180,8 +180,13 @@ impl FailedToolStore for BrowserFailedTools {
     }
 
     fn save(&self, entries: &[FailedToolEntry]) -> Result<(), String> {
+        let store = storage()?;
+        if entries.is_empty() {
+            store.remove_item(WEB_STORAGE_KEY).map_err(err)?;
+            return Ok(());
+        }
         let raw = tool_fail_log::entries_to_json(entries)?;
-        storage()?.set_item(WEB_STORAGE_KEY, &raw).map_err(err)
+        store.set_item(WEB_STORAGE_KEY, &raw).map_err(err)
     }
 }
 

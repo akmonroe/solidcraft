@@ -99,10 +99,14 @@ impl FailedToolLog {
     }
 
     fn persist(&self) {
-        let Some(store) = &self.store else { return };
+        let Some(store) = &self.store else {
+            log::warn!("failed-tool log has no store; skip persist ({} entries)", self.entries.len());
+            return;
+        };
         let snapshot: Vec<_> = self.entries.iter().cloned().collect();
-        if let Err(e) = store.save(&snapshot) {
-            log::warn!("failed-tool log could not be saved: {e}");
+        match store.save(&snapshot) {
+            Ok(()) => log::info!("failed-tool log persisted {} entries", snapshot.len()),
+            Err(e) => log::warn!("failed-tool log could not be saved: {e}"),
         }
     }
 }
@@ -136,6 +140,20 @@ impl FailedToolStore for JsonFileStore {
     }
 
     fn save(&self, entries: &[FailedToolEntry]) -> Result<(), String> {
+        if entries.is_empty() {
+            // Clear deletes the file so a force-stop cannot resurrect a stale copy.
+            if self.path.is_file() {
+                std::fs::remove_file(&self.path).map_err(|e| e.to_string())?;
+                log::info!("failed-tool log deleted {}", self.path.display());
+            } else {
+                log::info!("failed-tool log clear: no file at {}", self.path.display());
+            }
+            let tmp = self.path.with_extension("json.tmp");
+            if tmp.is_file() {
+                let _ = std::fs::remove_file(&tmp);
+            }
+            return Ok(());
+        }
         if let Some(parent) = self.path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
@@ -143,7 +161,9 @@ impl FailedToolStore for JsonFileStore {
         // Write beside the file then rename, so a crash mid-write never leaves a half file.
         let tmp = self.path.with_extension("json.tmp");
         std::fs::write(&tmp, raw.as_bytes()).map_err(|e| e.to_string())?;
-        std::fs::rename(&tmp, &self.path).map_err(|e| e.to_string())
+        std::fs::rename(&tmp, &self.path).map_err(|e| e.to_string())?;
+        log::info!("failed-tool log wrote {} entries to {}", entries.len(), self.path.display());
+        Ok(())
     }
 }
 
@@ -171,8 +191,12 @@ impl FailedToolStore for MapStore {
     }
 
     fn save(&self, entries: &[FailedToolEntry]) -> Result<(), String> {
-        let raw = entries_to_json(entries)?;
-        self.map.lock().map_err(|e| e.to_string())?.insert(self.key.clone(), raw);
+        let mut map = self.map.lock().map_err(|e| e.to_string())?;
+        if entries.is_empty() {
+            map.remove(&self.key);
+            return Ok(());
+        }
+        map.insert(self.key.clone(), entries_to_json(entries)?);
         Ok(())
     }
 }
@@ -280,7 +304,7 @@ mod tests {
         assert_eq!(tools, ["call_command", "solid.box"]);
         let mut log = FailedToolLog::with_store(Some(store));
         log.clear();
-        assert_eq!(std::fs::read_to_string(&path).unwrap().trim(), "[]");
+        assert!(!path.is_file(), "clear deletes the persisted file");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -300,7 +324,7 @@ mod tests {
         assert_eq!(reloaded.len(), 2);
         let mut log = FailedToolLog::with_store(Some(store.clone()));
         log.clear();
-        assert_eq!(store.get(WEB_STORAGE_KEY).as_deref(), Some("[]"));
+        assert!(store.get(WEB_STORAGE_KEY).is_none(), "clear removes the web key");
         assert!(FailedToolLog::with_store(Some(store)).is_empty());
     }
 }
