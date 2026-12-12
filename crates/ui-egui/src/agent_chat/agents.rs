@@ -93,7 +93,6 @@ impl Protocol {
         }
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn service_tiers(self, base_url: &str, responses: bool) -> &'static [ServiceTier] {
         match self {
             Protocol::OpenAi if responses && !is_opencode_go(base_url) => &[ServiceTier::Default, ServiceTier::Fast, ServiceTier::Ultrafast],
@@ -284,7 +283,6 @@ impl Entry {
             install: "",
         }
     }
-    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn service_tiers(&self) -> &'static [ServiceTier] {
         self.kind.protocol().map_or(&[], |protocol| protocol.service_tiers(&self.base_url, self.openai_responses))
     }

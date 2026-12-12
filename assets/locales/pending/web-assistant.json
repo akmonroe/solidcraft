@@ -1,0 +1,50 @@
+{
+  "en": {
+    "ui.agent_chat_web_api_only": "Agents that are programs are desktop-only. Use an API agent in the browser.",
+    "ui.agent_failed_tools": "Failed tool commands",
+    "ui.agent_failed_tools_clear": "Clear",
+    "ui.agent_failed_tools_empty": "No failed tool commands yet."
+  },
+  "de": {
+    "ui.agent_chat_web_api_only": "Agenten, die Programme sind, gibt es nur auf dem Desktop. Nutzen Sie im Browser einen API-Agenten.",
+    "ui.agent_failed_tools": "Fehlgeschlagene Werkzeugbefehle",
+    "ui.agent_failed_tools_clear": "Leeren",
+    "ui.agent_failed_tools_empty": "Noch keine fehlgeschlagenen Werkzeugbefehle."
+  },
+  "ja": {
+    "ui.agent_chat_web_api_only": "プログラムとして動くエージェントはデスクトップ専用です。ブラウザでは API エージェントを使ってください。",
+    "ui.agent_failed_tools": "失敗したツールコマンド",
+    "ui.agent_failed_tools_clear": "消去",
+    "ui.agent_failed_tools_empty": "失敗したツールコマンドはまだありません。"
+  },
+  "zh": {
+    "ui.agent_chat_web_api_only": "作为程序运行的智能体仅限桌面端。请在浏览器中使用 API 智能体。",
+    "ui.agent_failed_tools": "失败的工具命令",
+    "ui.agent_failed_tools_clear": "清除",
+    "ui.agent_failed_tools_empty": "尚无失败的工具命令。"
+  },
+  "ar": {
+    "ui.agent_chat_web_api_only": "الوكلاء الذين هم برامج متاحون على سطح المكتب فقط. استخدم وكيل API في المتصفح.",
+    "ui.agent_failed_tools": "أوامر الأدوات الفاشلة",
+    "ui.agent_failed_tools_clear": "مسح",
+    "ui.agent_failed_tools_empty": "لا توجد أوامر أدوات فاشلة بعد."
+  },
+  "he": {
+    "ui.agent_chat_web_api_only": "סוכנים שהם תוכניות זמינים רק בשולחן העבודה. השתמשו בסוכן API בדפדפן.",
+    "ui.agent_failed_tools": "פקודות כלי שנכשלו",
+    "ui.agent_failed_tools_clear": "נקה",
+    "ui.agent_failed_tools_empty": "עדיין אין פקודות כלי שנכשלו."
+  },
+  "vi": {
+    "ui.agent_chat_web_api_only": "Các tác nhân là chương trình chỉ có trên máy tính. Hãy dùng tác nhân API trong trình duyệt.",
+    "ui.agent_failed_tools": "Lệnh công cụ thất bại",
+    "ui.agent_failed_tools_clear": "Xóa",
+    "ui.agent_failed_tools_empty": "Chưa có lệnh công cụ thất bại."
+  },
+  "ko": {
+    "ui.agent_chat_web_api_only": "프로그램으로 실행되는 에이전트는 데스크톱 전용입니다. 브라우저에서는 API 에이전트를 사용하세요.",
+    "ui.agent_failed_tools": "실패한 도구 명령",
+    "ui.agent_failed_tools_clear": "지우기",
+    "ui.agent_failed_tools_empty": "실패한 도구 명령이 아직 없습니다."
+  }
+}

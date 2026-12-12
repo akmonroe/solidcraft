@@ -781,6 +781,8 @@ pub struct Services {
     pub restore_file: Option<Box<dyn Fn(&str)>>,
     /// The system keychain, for API agents' keys; None: keys can't be stored.
     pub secrets: Option<std::sync::Arc<dyn agent_chat::backend::Secrets>>,
+    /// Optional host storage for recent failed assistant tool commands (Android / web).
+    pub failed_tool_log: Option<std::sync::Arc<dyn agent_chat::tool_fail_log::FailedToolStore>>,
     pub show_in_folder: Option<Box<dyn Fn(&str)>>,
     /// Where the ticket server's sign-in is kept: the system keyring (the browser's storage on
     /// the web). Never a plain file.

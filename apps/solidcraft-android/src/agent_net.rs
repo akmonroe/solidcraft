@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use solidcraft_ui_egui::agent_chat::backend::{HttpRequest, HttpStreamResponse, Secrets};
+use solidcraft_ui_egui::agent_chat::tool_fail_log::{FailedToolEntry, FailedToolStore};
 
 /// API keys for agents, stored as JSON `{"agent_id":"key"}` in app-private settings (never logged).
 pub struct FileSecrets {
@@ -103,6 +104,38 @@ pub fn agent_http_stream(r: &HttpRequest, on_line: &mut dyn FnMut(&str) -> bool)
     } else {
         let body = response.body_mut().with_config().limit(16 << 20).read_to_vec().map_err(|e| e.to_string())?;
         Ok(HttpStreamResponse { status, content_type, streamed: false, body })
+    }
+}
+
+/// Failed tool commands next to agent-keys.json.
+pub struct FileFailedTools {
+    path: PathBuf,
+}
+
+impl FileFailedTools {
+    pub fn new(path: PathBuf) -> FileFailedTools {
+        FileFailedTools { path }
+    }
+}
+
+impl FailedToolStore for FileFailedTools {
+    fn load(&self) -> Result<Vec<FailedToolEntry>, String> {
+        if !self.path.is_file() {
+            return Ok(Vec::new());
+        }
+        let bytes = std::fs::read(&self.path).map_err(|e| e.to_string())?;
+        if bytes.is_empty() {
+            return Ok(Vec::new());
+        }
+        serde_json::from_slice(&bytes).map_err(|e| e.to_string())
+    }
+
+    fn save(&self, entries: &[FailedToolEntry]) -> Result<(), String> {
+        if let Some(parent) = self.path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let bytes = serde_json::to_vec(entries).map_err(|e| e.to_string())?;
+        crate::write_atomic(&self.path, &bytes).map_err(|e| e.to_string())
     }
 }
 

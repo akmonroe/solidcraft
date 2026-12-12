@@ -1,5 +1,4 @@
 //! Assistant presentation primitives; protocol state and action dispatch stay with callers.
-#[cfg(not(target_arch = "wasm32"))]
 use crate::BackingTooltipExt as _;
 use egui::{InnerResponse, Response, Ui, vec2};
 use solidcraft_theme::Tokens;
@@ -69,7 +68,6 @@ pub fn assistant_header<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> Inner
 }
 
 /// Inset controls band beneath the header, aligned with the conversation body.
-#[cfg(any(not(target_arch = "wasm32"), test))]
 pub fn assistant_controls<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> InnerResponse<R> {
     let t = Tokens::get();
     egui::Frame::NONE.inner_margin(egui::Margin::symmetric(t.space_12 as i8, t.space_8 as i8)).show(ui, |ui| {
@@ -79,7 +77,6 @@ pub fn assistant_controls<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> Inn
 }
 
 /// Where [`assistant_bubble_footer`] leaves the width its bubble's content needs.
-#[cfg(any(not(target_arch = "wasm32"), test))]
 fn bubble_needs_id() -> egui::Id {
     egui::Id::unique("sc_assistant_bubble_needs")
 }
@@ -90,7 +87,6 @@ fn bubble_needs_id() -> egui::Id {
 /// a stale width is discarded, so the bubble never shows at the wrong size. Content laid out at
 /// that width cannot report needing more, so when its height changes (it wraps differently:
 /// another message under the same id, a longer time) it is measured again.
-#[cfg(any(not(target_arch = "wasm32"), test))]
 pub fn assistant_bubble<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> InnerResponse<R> {
     let t = Tokens::get();
     let width = ui.available_width().max(0.0);
@@ -144,7 +140,6 @@ pub fn assistant_bubble<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> Inner
 
 /// The last row of an [`assistant_bubble`], laid out right to left at the bubble's right edge
 /// (a Copy button, a time): its own width counts towards the bubble's, not the room it spans.
-#[cfg(any(not(target_arch = "wasm32"), test))]
 pub fn assistant_bubble_footer<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> InnerResponse<R> {
     // What the rows above it need, before this row spans the width.
     let above = ui.min_rect().width();
@@ -155,7 +150,6 @@ pub fn assistant_bubble_footer<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -
 }
 
 /// Assistant prose remains unboxed and uses the shared readable body typography.
-#[cfg(any(not(target_arch = "wasm32"), test))]
 pub fn assistant_prose<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
     let t = Tokens::get();
     ui.scope(|ui| {
@@ -167,7 +161,6 @@ pub fn assistant_prose<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
     .inner
 }
 
-#[cfg(any(not(target_arch = "wasm32"), test))]
 #[derive(Clone, Copy)]
 pub enum AssistantToolState {
     Pending,
@@ -177,7 +170,6 @@ pub enum AssistantToolState {
 }
 
 /// A 15 pt status mark with distinct shape and colour for every tool state.
-#[cfg(any(not(target_arch = "wasm32"), test))]
 pub fn assistant_tool_status(ui: &mut Ui, state: AssistantToolState) -> Response {
     let t = Tokens::get();
     let size = t.space_12 + t.space_3;
@@ -211,7 +203,6 @@ pub fn assistant_tool_status(ui: &mut Ui, state: AssistantToolState) -> Response
 }
 
 /// Bordered tool group; the caller retains expansion, status and automation identities.
-#[cfg(any(not(target_arch = "wasm32"), test))]
 pub fn assistant_tool_frame<R>(ui: &mut Ui, failed: bool, add: impl FnOnce(&mut Ui) -> R) -> InnerResponse<R> {
     let t = Tokens::get();
     crate::Container::show_backing(
@@ -229,7 +220,6 @@ pub fn assistant_tool_frame<R>(ui: &mut Ui, failed: bool, add: impl FnOnce(&mut 
 }
 
 /// Individual tool-row surface, retaining a failed row's tint inside a shared group.
-#[cfg(any(not(target_arch = "wasm32"), test))]
 pub fn assistant_tool_row<R>(ui: &mut Ui, failed: bool, add: impl FnOnce(&mut Ui) -> R) -> InnerResponse<R> {
     let t = Tokens::get();
     crate::Container::show_backing(
@@ -240,7 +230,6 @@ pub fn assistant_tool_row<R>(ui: &mut Ui, failed: bool, add: impl FnOnce(&mut Ui
 }
 
 /// Indented detail box using the same field surface as inline command parameters.
-#[cfg(any(not(target_arch = "wasm32"), test))]
 pub fn assistant_tool_detail<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> InnerResponse<R> {
     let t = Tokens::get();
     crate::Container::show_backing(
@@ -255,7 +244,6 @@ pub fn assistant_tool_detail<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> 
 }
 
 /// Approval frame with a tinted heading. Permission choices remain entirely caller-owned.
-#[cfg(any(not(target_arch = "wasm32"), test))]
 pub fn assistant_approval<R>(ui: &mut Ui, title: &str, body: impl FnOnce(&mut Ui) -> R) -> InnerResponse<R> {
     let t = Tokens::get();
     let output = crate::Container::show_backing(
@@ -295,13 +283,11 @@ pub fn assistant_approval<R>(ui: &mut Ui, title: &str, body: impl FnOnce(&mut Ui
 
 /// Unframed growing editor inside the composer. The caller retains focus ID and Enter routing.
 /// Tokens: font_label, control_height, space_8 and shared text_input alignment.
-#[cfg(any(not(target_arch = "wasm32"), test))]
 pub fn assistant_input(ui: &mut Ui, id: egui::Id, value: &mut String, hint: &str) -> Response {
     composer_edit(ui, id, value, hint, None).response.response
 }
 
 /// The editor of `assistant_input`, with `layouter` drawing its text when given.
-#[cfg(any(not(target_arch = "wasm32"), test))]
 fn composer_edit<'a>(
     ui: &mut Ui,
     id: egui::Id,
@@ -335,7 +321,6 @@ fn composer_edit<'a>(
 }
 
 /// The composer hint laid out on one row of at most `width`, cut with an ellipsis.
-#[cfg(any(not(target_arch = "wasm32"), test))]
 pub fn assistant_hint_galley(ui: &Ui, hint: &str, width: f32) -> std::sync::Arc<egui::Galley> {
     let t = Tokens::get();
     let mut job = egui::text::LayoutJob::simple_singleline(hint.to_owned(), egui::FontId::proportional(t.font_label), ui.visuals().weak_text_color());
@@ -346,7 +331,6 @@ pub fn assistant_hint_galley(ui: &Ui, hint: &str, width: f32) -> std::sync::Arc<
 /// The composer's editor with a caller-supplied text layout (the pills of a message are drawn by
 /// it). Everything else is as `assistant_input`; the output carries the galley and the caret.
 /// Tokens: as `assistant_input`.
-#[cfg(not(target_arch = "wasm32"))]
 pub fn assistant_input_laid_out(
     ui: &mut Ui,
     id: egui::Id,
@@ -358,7 +342,6 @@ pub fn assistant_input_laid_out(
 }
 
 /// Compact right-aligned approval actions; wrapping grows by control rows, not the remaining card height.
-#[cfg(any(not(target_arch = "wasm32"), test))]
 pub fn assistant_actions<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> InnerResponse<R> {
     let t = Tokens::get();
     ui.allocate_ui_with_layout(
@@ -369,13 +352,11 @@ pub fn assistant_actions<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> Inne
 }
 
 /// All four corners follow the window radius cleanly.
-#[cfg(any(not(target_arch = "wasm32"), test))]
 fn composer_corners(t: &Tokens) -> egui::CornerRadius {
     egui::CornerRadius::same(t.radius_xl.saturating_sub(1))
 }
 
 /// Composer's rounded field surface with an accent border only while focused.
-#[cfg(any(not(target_arch = "wasm32"), test))]
 pub fn assistant_composer<R>(ui: &mut Ui, focused: bool, add: impl FnOnce(&mut Ui) -> R) -> InnerResponse<R> {
     let t = Tokens::get();
     crate::Container::show_backing(
@@ -394,7 +375,6 @@ pub fn assistant_composer<R>(ui: &mut Ui, focused: bool, add: impl FnOnce(&mut U
 }
 
 /// Circular neutral add-attachment action matching [`assistant_send`]'s diameter.
-#[cfg(any(not(target_arch = "wasm32"), test))]
 pub fn assistant_add(ui: &mut Ui, enabled: bool, label: &str) -> Response {
     let t = Tokens::get();
     ui.add_enabled_ui(enabled, |ui| {
@@ -421,7 +401,6 @@ pub fn assistant_add(ui: &mut Ui, enabled: bool, label: &str) -> Response {
 }
 
 /// Circular primary send or stop action. The caller retains queue and cancellation dispatch.
-#[cfg(any(not(target_arch = "wasm32"), test))]
 pub fn assistant_send(ui: &mut Ui, enabled: bool, busy: bool, label: &str) -> Response {
     let t = Tokens::get();
     ui.add_enabled_ui(enabled, |ui| {
@@ -444,7 +423,6 @@ pub fn assistant_send(ui: &mut Ui, enabled: bool, busy: bool, label: &str) -> Re
 }
 
 /// Pinned composer footer on the conversation background. The enclosing shell retains scrolling and sizing.
-#[cfg(any(not(target_arch = "wasm32"), test))]
 pub fn assistant_composer_footer<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> InnerResponse<R> {
     let t = Tokens::get();
     crate::Container::show_backing(
@@ -461,7 +439,6 @@ pub fn assistant_composer_footer<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R)
 }
 
 /// Centred setup copy and caller-supplied action, bounded to a readable 300 pt column.
-#[cfg(any(not(target_arch = "wasm32"), test))]
 pub fn assistant_empty<R>(ui: &mut Ui, title: &str, body: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
     let t = Tokens::get();
     let width = ui.available_width().min(t.form_card_width + t.space_24 + t.space_12).max(0.0);
@@ -480,7 +457,6 @@ pub fn assistant_empty<R>(ui: &mut Ui, title: &str, body: &str, add: impl FnOnce
 }
 
 /// Semantic warning/error/information band with caller-owned text and actions.
-#[cfg(any(not(target_arch = "wasm32"), test))]
 pub fn assistant_banner<R>(ui: &mut Ui, tone: AssistantTone, add: impl FnOnce(&mut Ui) -> R) -> InnerResponse<R> {
     banner(ui, tone, add)
 }

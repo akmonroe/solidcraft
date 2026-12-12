@@ -604,6 +604,8 @@ impl Shell {
             solve.load_prefs(prefs);
         }
         crate::agent_net::seed_default_agents(&mut solve);
+        let failed_store = solve.services.failed_tool_log.clone();
+        solve.agent_chat.attach_failed_tool_store(failed_store);
         let graphics_settings = graphics::settings(&settings);
         solve.preferences.graphics_backend = graphics::chosen(&graphics_settings).to_string();
         solve.share_plugin_grants();
@@ -984,6 +986,7 @@ impl Shell {
 fn services(docs: &Rc<RefCell<Documents>>, settings: &Path) -> Services {
     let (open, save, folder) = (docs.clone(), docs.clone(), docs.clone());
     let secrets = std::sync::Arc::new(crate::agent_net::FileSecrets::new(settings.join("agent-keys.json")));
+    let failed_tool_log = std::sync::Arc::new(crate::agent_net::FileFailedTools::new(settings.join("agent-failed-tools.json")));
     Services {
         pick_open: Some(Box::new(move |filters: &[OpenFilter]| open.borrow_mut().pick_open(filters))),
         pick_save: Some(Box::new(move |name: &str, exts: &[&str]| save.borrow_mut().pick_save(name, exts))),
@@ -992,6 +995,7 @@ fn services(docs: &Rc<RefCell<Documents>>, settings: &Path) -> Services {
         agent_http: Some(std::sync::Arc::new(crate::agent_net::agent_http)),
         agent_http_stream: Some(std::sync::Arc::new(crate::agent_net::agent_http_stream)),
         secrets: Some(secrets),
+        failed_tool_log: Some(failed_tool_log),
         ..Default::default()
     }
 }

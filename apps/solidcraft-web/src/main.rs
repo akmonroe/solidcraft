@@ -8,6 +8,8 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 #[cfg(target_arch = "wasm32")]
+mod agent_net;
+#[cfg(target_arch = "wasm32")]
 mod api;
 #[cfg(any(target_arch = "wasm32", test))]
 mod channel;
@@ -1655,6 +1657,7 @@ mod web {
 
     pub fn start() {
         eframe::WebLogger::init(log::LevelFilter::Info).ok();
+        crate::agent_net::install_wasm_http_hooks();
         solidcraft_ui_egui::i18n::install();
         solidcraft_look::install_tables();
         solidcraft_ui_egui::workspace::install_tabs();
@@ -1747,6 +1750,10 @@ mod web {
                             ticket_secrets: Some(std::sync::Arc::new(crate::tickets::BrowserSecrets)),
                             browser_files: Some(Box::new(move || shown.panel.set(true))),
                             install_app: Some(crate::install::service(&cc.egui_ctx)),
+                            agent_http: Some(std::sync::Arc::new(crate::agent_net::agent_http)),
+                            agent_http_stream: Some(std::sync::Arc::new(crate::agent_net::agent_http_stream)),
+                            secrets: Some(crate::agent_net::secrets()),
+                            failed_tool_log: Some(crate::agent_net::failed_tool_store()),
                             #[cfg(feature = "usage-stats")]
                             usage_http: Some(std::sync::Arc::new(crate::usage::post)),
                             ..Default::default()
@@ -1770,6 +1777,9 @@ mod web {
                         if launch.persists() && let Some(p) = cc.storage.and_then(|s| solidcraft_ui_egui::prefs::stored(|k| s.get_string(&crate::channel::key(k)))) {
                             app.load_prefs(&p);
                         }
+                        crate::agent_net::seed_default_agents(&mut app);
+                        let failed_store = app.services.failed_tool_log.clone();
+                        app.agent_chat.attach_failed_tool_store(failed_store);
                         // Before any design opens: it may get its remembered views back (#23271).
                         if launch.persists() {
                             let saved = window.local_storage().ok().flatten().and_then(|s| s.get_item(&crate::view_memory_key()).ok().flatten());

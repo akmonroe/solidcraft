@@ -73,7 +73,6 @@ impl Review {
         Some(p)
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn fields(&mut self, ui: &mut egui::Ui) {
         ui.label(tr("ui.agent_hole_review_position"));
         let mut row = |label: &str, key: &str, value: &mut String, hint: &str| {

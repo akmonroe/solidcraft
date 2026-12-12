@@ -573,17 +573,18 @@ pub fn page(app: &mut SolveApp, ui: &mut egui::Ui) {
                 ui_kit::help_icon(ui, tr!("ui.ai_show_features_note"));
             });
             let locked = app.policy.locks("ai_toolbar_button");
-            ui.add_enabled_ui(app.preferences.ai_features && !cfg!(target_arch = "wasm32"), |ui| {
+            ui.add_enabled_ui(app.preferences.ai_features, |ui| {
                 let response =
                     crate::policy::row(ui, locked, |ui| ui_kit::checkbox(ui, tr!("ui.ai_toolbar_button"), &mut app.preferences.ai_toolbar_button))
                         .backing_on_hover_text(tr!("ui.ai_toolbar_button_note"));
                 solidcraft_ui_registry::publish_handle("prefs:ai_toolbar_button", response.rect.center());
             });
-            if cfg!(target_arch = "wasm32") {
-                ui_kit::text(ui, tr!("ui.agent_chat_desktop_only"), ui_kit::Text::Hint("desktop"));
+            #[cfg(target_arch = "wasm32")]
+            {
+                ui_kit::text(ui, tr!("ui.agent_chat_web_api_only"), ui_kit::Text::Hint("web_api"));
             }
         });
-        ui.add_enabled_ui(app.preferences.ai_features && !cfg!(target_arch = "wasm32"), |ui| {
+        ui.add_enabled_ui(app.preferences.ai_features, |ui| {
             permissions_section(app, ui);
             #[cfg(not(target_arch = "wasm32"))]
             {
@@ -591,8 +592,8 @@ pub fn page(app: &mut SolveApp, ui: &mut egui::Ui) {
                 if app.preferences.ai_features && browsing && app.agent_chat.detection.is_none() && app.agent_chat.detecting.is_none() {
                     refresh(app, &ui.ctx().clone());
                 }
-                agents_section(app, ui);
             }
+            agents_section(app, ui);
             instructions_section(app, ui);
             allowed_folders_section(app, ui);
             panel_section(app, ui);
@@ -969,6 +970,46 @@ fn control_channel(app: &mut SolveApp, ui: &mut egui::Ui) {
     if let Some(note) = note {
         ui_kit::text(ui, &note, ui_kit::Text::Hint("control_channel"));
     }
+}
+
+/// Configured API agents only (no ACP discovery on the web).
+#[cfg(target_arch = "wasm32")]
+fn agents_section(app: &mut SolveApp, ui: &mut egui::Ui) {
+    let all: Vec<_> = agents::entries(app).into_iter().filter(|e| e.kind.is_api()).collect();
+    let d = &app.preferences.agent_default;
+    let default = if all.iter().any(|e| &e.id == d) { Some(d.clone()) } else { all.first().map(|e| e.id.clone()) };
+    let t = solidcraft_theme::Tokens::get();
+    ui_kit::settings_section_count(ui, "agents", tr!("ui.ai_agents"), Some(&all.len().to_string()), |ui| {
+        if all.is_empty() {
+            ui_kit::empty_box(ui, "assistant_agents", tr!("ai.prefs.no_agents"));
+            ui_kit::text(ui, tr!("ui.agent_chat_web_api_only"), ui_kit::Text::Hint("web_api_agents"));
+        }
+        for entry in &all {
+            ui.push_id(&entry.id, |ui| {
+                let detail = entry.detail();
+                let _ = crate::ui_kit::settings_search::block_gate(ui, &entry.name, Some(&format!("{} {detail}", entry.id)));
+                let card = ui_kit::settings_card(ui, |ui| {
+                    ui.label(egui::RichText::new(&entry.name).strong().size(t.font_label).color(t.form_ink));
+                    ui_kit::text(ui, &detail, ui_kit::Text::Hint("agent_detail"));
+                    ui.horizontal(|ui| {
+                        let is_default = default.as_deref() == Some(entry.id.as_str());
+                        let choice = ui_kit::button(
+                            ui,
+                            tr_by_id(if is_default { "ui.ai_default" } else { "ai.prefs.make_default" }),
+                            if is_default { ui_kit::Button::SmallSelected } else { ui_kit::Button::Small },
+                        );
+                        if choice.clicked() {
+                            app.preferences.agent_default = entry.id.clone();
+                        }
+                    });
+                });
+                let _ = card;
+            });
+        }
+        if ui_kit::button(ui, tr!("ui.ai_add_agent"), ui_kit::Button::Normal).clicked() {
+            open_add(app);
+        }
+    });
 }
 
 /// The agents: found and added, with Test, Default, a permission override and Remove.

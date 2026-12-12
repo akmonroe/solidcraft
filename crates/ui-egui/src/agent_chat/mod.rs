@@ -21,7 +21,6 @@ pub mod acp;
 #[cfg(not(target_arch = "wasm32"))]
 mod acp_client;
 pub mod agents;
-#[cfg(not(target_arch = "wasm32"))]
 mod api_client;
 pub mod attach;
 pub mod backend;
@@ -48,6 +47,7 @@ pub mod settings;
 pub mod summary;
 pub(crate) mod tab_status;
 mod times;
+pub mod tool_fail_log;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -200,7 +200,6 @@ struct Decode {
 }
 
 /// How a picture can be drawn now.
-#[cfg(not(target_arch = "wasm32"))]
 pub enum Shown {
     /// Still being decoded: a repaint comes when it is in.
     Loading,
@@ -218,32 +217,39 @@ impl Picture {
         Self { bytes, note: note.into(), view, decode: Arc::default() }
     }
 
-    /// The picture as a texture, decoded in the background on first use.
-    #[cfg(not(target_arch = "wasm32"))]
+    /// The picture as a texture, decoded in the background on first use (sync on wasm).
     fn texture(&self, ctx: &egui::Context) -> Shown {
         use std::sync::atomic::Ordering;
         if let Some(done) = self.decode.texture.get() {
             return done.clone().map_or(Shown::Failed, Shown::Ready);
         }
-        if !self.decode.started.swap(true, Ordering::AcqRel) {
-            let (bytes, decode, ctx) = (Arc::clone(&self.bytes), Arc::clone(&self.decode), ctx.clone());
-            let spawned = std::thread::Builder::new().name("agent-chat-picture".into()).spawn(move || {
-                let texture = decode_picture(&bytes).map(|image| ctx.load_texture("sc_agent_chat_picture", image, egui::TextureOptions::LINEAR));
-                let _ = decode.texture.set(texture);
-                ctx.request_repaint();
-            });
-            if spawned.is_err() {
-                let _ = self.decode.texture.set(None);
-                return Shown::Failed;
-            }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let texture = decode_picture(&self.bytes).map(|image| ctx.load_texture("sc_agent_chat_picture", image, egui::TextureOptions::LINEAR));
+            let _ = self.decode.texture.set(texture.clone());
+            return texture.map_or(Shown::Failed, Shown::Ready);
         }
-        Shown::Loading
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if !self.decode.started.swap(true, Ordering::AcqRel) {
+                let (bytes, decode, ctx) = (Arc::clone(&self.bytes), Arc::clone(&self.decode), ctx.clone());
+                let spawned = std::thread::Builder::new().name("agent-chat-picture".into()).spawn(move || {
+                    let texture = decode_picture(&bytes).map(|image| ctx.load_texture("sc_agent_chat_picture", image, egui::TextureOptions::LINEAR));
+                    let _ = decode.texture.set(texture);
+                    ctx.request_repaint();
+                });
+                if spawned.is_err() {
+                    let _ = self.decode.texture.set(None);
+                    return Shown::Failed;
+                }
+            }
+            Shown::Loading
+        }
     }
 }
 
 /// Decode a picture in any format the app reads, within limits (it came through the attachment
 /// checks already; a hostile header still can't ask for gigabytes here).
-#[cfg(not(target_arch = "wasm32"))]
 fn decode_picture(bytes: &[u8]) -> Option<egui::ColorImage> {
     let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?;
     let mut limits = image::Limits::default();
@@ -558,7 +564,6 @@ struct ModelRevert {
     saved: Option<String>,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 struct ServiceTierChoice {
     agent_id: String,
     endpoint: String,
@@ -666,7 +671,6 @@ pub struct AgentChat {
     /// The number the next quote pill gets.
     next_quote: u32,
     /// Transient UI state for the floating Quote button over selected Assistant reply text.
-    #[cfg(not(target_arch = "wasm32"))]
     quote_anchor: panel::QuoteAnchor,
     /// Where in the box (character) the pick being made goes; the end when unknown.
     pick_at: Option<usize>,
@@ -771,7 +775,6 @@ pub struct AgentChat {
     /// Config `(option_id, value)` pairs already sent from saved Preferences for the active session.
     applied_saved_configs: std::collections::BTreeSet<(String, String)>,
     /// An endpoint's tier override for this conversation.
-    #[cfg(not(target_arch = "wasm32"))]
     api_service_tier: Option<ServiceTierChoice>,
     /// An API endpoint's models, kept per endpoint (its base URL) for the next connection.
     models_cache: std::collections::HashMap<String, Vec<acp::ModelInfo>>,
@@ -820,6 +823,8 @@ pub struct AgentChat {
     pending_model_probes: Vec<agents::Entry>,
     #[cfg(not(target_arch = "wasm32"))]
     active_model_probe: Option<ModelProbe>,
+    /// Recent failed tool commands for the Assistant panel.
+    pub failed_tools: tool_fail_log::FailedToolLog,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -885,7 +890,6 @@ impl AgentChat {
         }
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     fn service_tier(&self, entry: &agents::Entry) -> agents::ServiceTier {
         self.api_service_tier
             .as_ref()
@@ -895,6 +899,11 @@ impl AgentChat {
 }
 
 impl AgentChat {
+    /// Attach host storage for the failed-tool log (web localStorage / Android file).
+    pub fn attach_failed_tool_store(&mut self, store: Option<std::sync::Arc<dyn tool_fail_log::FailedToolStore>>) {
+        self.failed_tools = tool_fail_log::FailedToolLog::with_store(store);
+    }
+
     /// The active turn's validity flag, for async requests started synchronously during a turn
     /// (Part of #23624).
     pub(crate) fn active_turn(&self) -> Option<Arc<std::sync::atomic::AtomicBool>> {
@@ -1398,6 +1407,21 @@ impl AgentChat {
                 }
                 // Arguments too large to show or read are left with the agent.
                 let input = input.filter(|v| serde_json::to_string(v).is_ok_and(|s| s.len() <= MAX_TOOL_INPUT));
+                if status == Some(ToolStatus::Failed) {
+                    let prior = self.items.iter().rev().find_map(|i| match i {
+                        Item::Tool { id: x, title: t, kind: k, input: inp, .. } if *x == id => Some((t.as_str(), k.as_str(), inp.as_ref())),
+                        _ => None,
+                    });
+                    let tool_name = title
+                        .clone()
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| kind.clone().filter(|s| !s.is_empty()))
+                        .or_else(|| prior.map(|(t, k, _)| if t.is_empty() { k.to_string() } else { t.to_string() }))
+                        .unwrap_or_else(|| id.clone());
+                    let args = input.as_ref().cloned().or_else(|| prior.and_then(|(_, _, inp)| inp.cloned())).unwrap_or(Value::Null);
+                    let err = output.clone().unwrap_or_default();
+                    self.failed_tools.record_tool_args(&tool_name, &args, &err);
+                }
                 let existing = self.items.iter_mut().rev().find(|i| matches!(i, Item::Tool { id: x, .. } if *x == id));
                 if let Some(Item::Tool { title: t, kind: k, status: s, input: i, output: o, .. }) = existing {
                     if let Some(v) = title {
@@ -1614,7 +1638,7 @@ struct Question {
 
 /// The AI features are on (the master switch in Settings → AI) and this is the desktop app.
 pub fn shown(app: &SolveApp) -> bool {
-    app.preferences.ai_features && cfg!(not(target_arch = "wasm32"))
+    app.preferences.ai_features
 }
 
 /// The Assistant button in the application bar is shown (honours the existing preference).
@@ -1720,7 +1744,6 @@ fn working_dir() -> std::path::PathBuf {
 }
 
 /// Start the agent: the chat's control endpoint for its MCP bridge if needed, the process.
-#[cfg(not(target_arch = "wasm32"))]
 pub fn connect(app: &mut SolveApp, ctx: &egui::Context) {
     disconnect(app);
     let entry = agents::current(app);
@@ -1733,7 +1756,6 @@ pub fn connect(app: &mut SolveApp, ctx: &egui::Context) {
 /// the agent of a tab behind the shown one): the agent `entry` the caller picked for it, and the
 /// window's endpoint starter, which a hidden tab's conversation does not hold itself. The caller
 /// has disconnected the conversation first.
-#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn connect_on(
     chat: &mut AgentChat,
     preferences: &mut crate::prefs::Prefs,
@@ -1749,6 +1771,12 @@ pub(crate) fn connect_on(
         chat.picking = Some(true);
         return;
     };
+    #[cfg(target_arch = "wasm32")]
+    if entry.kind == agents::Kind::Acp {
+        chat.notice(tr!("ui.agent_chat_web_api_only"), true);
+        chat.state = Some(State::Failed);
+        return;
+    }
     // An API agent's key comes from the keychain for this connection only.
     let key = if entry.kind.is_api() && entry.key {
         match services.secrets.as_ref().map(|s| s.get(&entry.id)) {
@@ -1781,8 +1809,10 @@ pub(crate) fn connect_on(
             chat.tools_tx = Some(tx);
         }
     }
+    #[cfg(not(target_arch = "wasm32"))]
     let cli = find_cli();
     let in_process_tools = api_agent && chat.tools_tx.is_some();
+    #[cfg(not(target_arch = "wasm32"))]
     if !in_process_tools {
         if chat.tools_port.is_none() {
             chat.notice(tr!("ui.agent_chat_no_control"), true);
@@ -1795,19 +1825,28 @@ pub(crate) fn connect_on(
     if let Some(hint) = entry.problem_hint() {
         chat.notice(hint, true);
     }
+    #[cfg(not(target_arch = "wasm32"))]
     let allow_paths = configured_allow_paths(&preferences.agent_allowed_paths);
+    #[cfg(not(target_arch = "wasm32"))]
     let bridge = cli.zip(chat.tools_port).map(|(cli, port)| acp::McpBridge { cli, port, allow_paths });
+    #[cfg(target_arch = "wasm32")]
+    let bridge = None;
     chat.tools_available = Some(bridge.is_some() || in_process_tools);
     chat.tools_bridged = bridge.is_some();
     let wake = ctx.clone();
     let cwd = working_dir();
     let plans = cwd.join(acp::PLANS_FOLDER);
+    #[cfg(not(target_arch = "wasm32"))]
     tidy_plans(&plans, std::time::SystemTime::now());
     chat.plans = Some(plans);
     let start = backend::StartContext { cwd, bridge, tools: chat.tools_tx.clone(), wake: Box::new(move || wake_host(&wake)) };
     let started: Result<Box<dyn ChatBackend>, String> = match entry.kind {
+        #[cfg(not(target_arch = "wasm32"))]
         agents::Kind::Acp if entry.argv.is_empty() => Err(tr!("ui.agent_chat_none_found").to_string()),
+        #[cfg(not(target_arch = "wasm32"))]
         agents::Kind::Acp => acp_client::AcpBackend::start(&entry.argv, start).map(|b| Box::new(b) as Box<dyn ChatBackend>),
+        #[cfg(target_arch = "wasm32")]
+        agents::Kind::Acp => Err(tr!("ui.agent_chat_web_api_only").to_string()),
         kind @ (agents::Kind::Api | agents::Kind::Anthropic) => match http {
             Some(http) => {
                 let protocol = if kind == agents::Kind::Anthropic { agents::Protocol::Anthropic } else { agents::Protocol::OpenAi };
@@ -1838,24 +1877,27 @@ pub(crate) fn connect_on(
     match started {
         Ok(mut b) => {
             b.set_instructions(&preferences.agent_instructions);
-            let tier = if chat.api_service_tier.as_ref().is_some_and(|c| c.agent_id == entry.id && c.endpoint == entry.base_url) {
-                chat.service_tier(&entry)
-            } else {
-                preferences
-                    .agent_service_tiers
-                    .get(&entry.id)
-                    .copied()
-                    .filter(|t| entry.service_tiers().contains(t))
-                    .unwrap_or(agents::ServiceTier::Default)
-            };
-            if tier != agents::ServiceTier::Default {
-                b.set_service_tier(tier);
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let tier = if chat.api_service_tier.as_ref().is_some_and(|c| c.agent_id == entry.id && c.endpoint == entry.base_url) {
+                    chat.service_tier(&entry)
+                } else {
+                    preferences
+                        .agent_service_tiers
+                        .get(&entry.id)
+                        .copied()
+                        .filter(|t| entry.service_tiers().contains(t))
+                        .unwrap_or(agents::ServiceTier::Default)
+                };
+                if tier != agents::ServiceTier::Default {
+                    b.set_service_tier(tier);
+                }
+                chat.api_service_tier = (tier != agents::ServiceTier::Default).then_some(ServiceTierChoice {
+                    agent_id: entry.id.clone(),
+                    endpoint: entry.base_url.clone(),
+                    tier,
+                });
             }
-            chat.api_service_tier = (tier != agents::ServiceTier::Default).then_some(ServiceTierChoice {
-                agent_id: entry.id.clone(),
-                endpoint: entry.base_url.clone(),
-                tier,
-            });
             preferences.agent_last = entry.id.clone();
             chat.backend = Some(b);
             chat.argv = entry.argv.clone();
@@ -5287,8 +5329,6 @@ pub fn set_config_option(app: &mut SolveApp, id: &str, value: &str) {
 }
 
 /// Set the tier for the selected endpoint's next turn. A disconnected chat applies it on connect.
-#[cfg(not(target_arch = "wasm32"))]
-#[allow(dead_code)]
 fn set_service_tier(app: &mut SolveApp, tier: agents::ServiceTier) {
     let Some(entry) = agents::current(app) else { return };
     if !entry.service_tiers().contains(&tier) {
