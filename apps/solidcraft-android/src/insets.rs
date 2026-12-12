@@ -37,11 +37,8 @@ impl Insets {
         let scale = if pixels_per_point.is_finite() && pixels_per_point > 0.0 { pixels_per_point } else { 1.0 };
         let keyboard = usable(self.keyboard);
         let bars = usable(self.bottom);
-        let bottom = if height_px.is_finite() && height_px > 0.0 {
-            bars.max(keyboard.min(height_px * MAX_KEYBOARD_SHARE))
-        } else {
-            bars.max(keyboard)
-        };
+        let bottom =
+            if height_px.is_finite() && height_px > 0.0 { bars.max(keyboard.min(height_px * MAX_KEYBOARD_SHARE)) } else { bars.max(keyboard) };
         egui::SafeAreaInsets(egui::epaint::MarginF32 {
             left: usable(self.left) / scale,
             right: usable(self.right) / scale,

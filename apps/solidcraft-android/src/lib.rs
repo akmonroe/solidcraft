@@ -35,6 +35,10 @@ pub(crate) fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Res
     std::fs::rename(&tmp, path)
 }
 
+#[cfg(target_os = "android")]
+mod agent_net;
+#[cfg(target_os = "android")]
+mod assistant;
 #[cfg(all(target_os = "android", feature = "control"))]
 mod control;
 #[cfg(target_os = "android")]
@@ -43,10 +47,6 @@ mod java;
 mod logcat;
 #[cfg(target_os = "android")]
 mod pointers;
-#[cfg(target_os = "android")]
-mod agent_net;
-#[cfg(target_os = "android")]
-mod assistant;
 #[cfg(target_os = "android")]
 mod shell;
 

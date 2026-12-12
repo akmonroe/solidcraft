@@ -7,6 +7,7 @@ import android.content.ClipboardManager;
 import android.content.ContentResolver;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.database.Cursor;
 import android.graphics.Color;
@@ -40,6 +41,7 @@ import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.io.ByteArrayOutputStream;
 import java.util.List;
 import org.json.JSONArray;
 import org.json.JSONException;
@@ -403,6 +405,20 @@ public final class SolidCraftActivity extends NativeActivity {
         Uri uri = resultCode == RESULT_OK && data != null ? data.getData() : null;
         if (uri != null) {
             keepAccess(uri, data.getFlags());
+            // A folder pick is remembered only when Preferences stores it as the designs folder,
+            // so browsing a folder for something else does not change where Save writes.
+            rememberPlace(uri, false);
+        }
+        if (requestCode == TREE_REQUEST) {
+            try {
+                JSONObject event = new JSONObject();
+                event.put("kind", "folder");
+                event.put("uri", uri == null ? JSONObject.NULL : uri.toString());
+                post(event);
+            } catch (JSONException e) {
+                Log.e(TAG, "folder", e);
+            }
+            return;
         }
         try {
             JSONObject event = new JSONObject();
@@ -675,6 +691,7 @@ public final class SolidCraftActivity extends NativeActivity {
             intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
                     | Intent.FLAG_GRANT_WRITE_URI_PERMISSION
                     | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+            aimAtLastPlace(intent);
             start(activity, intent, request);
         });
     }
@@ -694,8 +711,131 @@ public final class SolidCraftActivity extends NativeActivity {
             intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
                     | Intent.FLAG_GRANT_WRITE_URI_PERMISSION
                     | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+            aimAtLastPlace(intent);
             start(activity, intent, request);
         });
+    }
+
+    /** Request code for the folder picker; document pickers use their own request numbers. */
+    private static final int TREE_REQUEST = 0x51f0;
+
+    /** Ask for a folder to remember as the place Save writes new files. */
+    public static void pickTree(int request) {
+        // The result is recognised by TREE_REQUEST; the caller's number is unused.
+        if (request < 0) {
+            return;
+        }
+        SolidCraftActivity activity = current;
+        if (activity == null) {
+            return;
+        }
+        activity.runOnUiThread(() -> {
+            Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+            intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
+                    | Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                    | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+            aimAtLastPlace(intent);
+            start(activity, intent, TREE_REQUEST);
+        });
+    }
+
+    /** Remember {@code uri} as the folder later saves of new files go to. */
+    public static void rememberDefaultFolder(String uri) {
+        SharedPreferences prefs = prefs();
+        if (prefs == null || uri == null || uri.isEmpty()) {
+            return;
+        }
+        prefs.edit().putString("default_folder", uri).apply();
+    }
+
+    /** Forget the remembered folder, so the next save asks where to put the file. */
+    public static void clearDefaultFolder() {
+        SharedPreferences prefs = prefs();
+        if (prefs == null) {
+            return;
+        }
+        prefs.edit().remove("default_folder").apply();
+    }
+
+    /** The remembered folder's tree URI, or empty when none is set. */
+    public static String defaultFolder() {
+        SharedPreferences prefs = prefs();
+        if (prefs == null) {
+            return "";
+        }
+        String tree = prefs.getString("default_folder", "");
+        return tree == null ? "" : tree;
+    }
+
+    /**
+     * Create {@code name} in the remembered folder. Returns the new document URI, or null when
+     * no folder is remembered or the provider refuses (the caller then shows the save picker).
+     */
+    public static String createInFolder(String name, String mimeType) {
+        String tree = defaultFolder();
+        Context context = application;
+        if (tree.isEmpty() || context == null || name == null || name.isEmpty()) {
+            return null;
+        }
+        try {
+            Uri treeUri = Uri.parse(tree);
+            Uri parent = DocumentsContract.buildDocumentUriUsingTree(treeUri, DocumentsContract.getTreeDocumentId(treeUri));
+            Uri created = DocumentsContract.createDocument(context.getContentResolver(), parent, mimeType, name);
+            if (created == null) {
+                return null;
+            }
+            rememberPlace(created, false);
+            try {
+                context.getContentResolver().takePersistableUriPermission(
+                        created, Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+            } catch (Exception e) {
+                // The tree grant already covers documents created inside it.
+                Log.w(TAG, "the access to " + created + " lasts with the remembered folder: " + e);
+            }
+            return created.toString();
+        } catch (Exception e) {
+            Log.w(TAG, "could not create " + name + " in the remembered folder: " + e);
+            return null;
+        }
+    }
+
+    private static SharedPreferences prefs() {
+        Context context = application;
+        if (context == null) {
+            return null;
+        }
+        return context.getSharedPreferences("solidcraft-documents", Context.MODE_PRIVATE);
+    }
+
+    private static void rememberPlace(Uri uri, boolean folder) {
+        SharedPreferences prefs = prefs();
+        if (prefs == null || uri == null) {
+            return;
+        }
+        SharedPreferences.Editor edit = prefs.edit().putString("last_document", uri.toString());
+        if (folder) {
+            edit.putString("default_folder", uri.toString());
+        }
+        edit.apply();
+    }
+
+    private static void aimAtLastPlace(Intent intent) {
+        SharedPreferences prefs = prefs();
+        if (prefs == null || Build.VERSION.SDK_INT < 26) {
+            return;
+        }
+        String last = prefs.getString("default_folder", "");
+        if (last == null || last.isEmpty()) {
+            last = prefs.getString("last_document", "");
+        }
+        if (last == null || last.isEmpty()) {
+            return;
+        }
+        try {
+            intent.putExtra(DocumentsContract.EXTRA_INITIAL_URI, Uri.parse(last));
+        } catch (Exception e) {
+            Log.w(TAG, "last folder not used: " + e);
+        }
     }
 
     private static void start(SolidCraftActivity activity, Intent intent, int request) {
@@ -770,6 +910,8 @@ public final class SolidCraftActivity extends NativeActivity {
 
     /**
      * Copy the file at {@code path} over document {@code uri}. Blocks: called on a worker thread.
+     * The previous bytes are kept until the new ones are written in full, and put back if the
+     * write fails, so a failed save does not leave a truncated document.
      * Returns null, or what went wrong.
      */
     public static String copyOut(String path, String uri) {
@@ -778,16 +920,54 @@ public final class SolidCraftActivity extends NativeActivity {
             return "the app is closing";
         }
         ContentResolver resolver = context.getContentResolver();
-        try (InputStream in = new FileInputStream(path);
-                OutputStream out = openTruncated(resolver, Uri.parse(uri))) {
-            if (out == null) {
-                return "the document cannot be written";
+        Uri target = Uri.parse(uri);
+        byte[] previous = null;
+        boolean hadPrevious = false;
+        try (InputStream existing = resolver.openInputStream(target)) {
+            if (existing != null) {
+                previous = readAll(existing);
+                hadPrevious = true;
             }
-            copy(in, out);
-            return null;
+        } catch (Exception e) {
+            // A document just created may not be readable yet; a failed write then has nothing to restore.
+            Log.w(TAG, "no previous contents for " + uri + ": " + e);
+        }
+        byte[] next;
+        try (InputStream in = new FileInputStream(path)) {
+            next = readAll(in);
         } catch (Exception e) {
             return e.toString();
         }
+        try (OutputStream out = openTruncated(resolver, target)) {
+            if (out == null) {
+                return "the document cannot be written";
+            }
+            out.write(next);
+            out.flush();
+            return null;
+        } catch (Exception e) {
+            if (hadPrevious && previous != null) {
+                try (OutputStream restore = openTruncated(resolver, target)) {
+                    if (restore != null) {
+                        restore.write(previous);
+                        restore.flush();
+                    }
+                } catch (Exception ignored) {
+                    Log.w(TAG, "could not restore " + uri);
+                }
+            }
+            return e.toString();
+        }
+    }
+
+    private static byte[] readAll(InputStream in) throws java.io.IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        byte[] buffer = new byte[1 << 16];
+        int n;
+        while ((n = in.read(buffer)) > 0) {
+            out.write(buffer, 0, n);
+        }
+        return out.toByteArray();
     }
 
     /** A document opened for writing from its start: "wt" where the provider has it, else "w". */

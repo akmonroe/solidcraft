@@ -1461,7 +1461,6 @@ fn agent_http_stream(
     on_line: &mut dyn FnMut(&str) -> bool,
 ) -> Result<solidcraft_ui_egui::agent_chat::backend::HttpStreamResponse, String> {
     use solidcraft_ui_egui::agent_chat::backend::HttpStreamResponse;
-    use std::io::BufRead;
     let mut response = agent_http_response(r)?;
     let status = response.status().as_u16();
     let content_type = response.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();

@@ -174,9 +174,7 @@ impl Frame {
             Drawer::History => bottom(view.height() * 0.5),
             Drawer::Tools if self.landscape => Rect::from_min_size(view.min, vec2((view.width() * 0.6).min(SIDE_WIDTH * 1.25), view.height())),
             Drawer::Tools => bottom(view.height() * 0.7),
-            Drawer::Assistant if self.landscape => {
-                Rect::from_min_size(view.min, vec2((view.width() * 0.6).min(SIDE_WIDTH * 1.25), view.height()))
-            }
+            Drawer::Assistant if self.landscape => Rect::from_min_size(view.min, vec2((view.width() * 0.6).min(SIDE_WIDTH * 1.25), view.height())),
             // While the system keyboard is up the tool bar is gone (`bar` is empty) and the
             // content rect already ends above the IME: use most of that room so the prompt and
             // the latest messages stay in view instead of a short sheet under the keyboard.

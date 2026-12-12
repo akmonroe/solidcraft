@@ -365,10 +365,6 @@ fn with_the_keyboard_up_the_assistant_drawer_uses_most_of_the_view() {
     settle(&mut h);
     let f = frame(&h);
     let drawer = rect_of("phone:drawer").expect("the Assistant drawer");
-    assert!(
-        drawer.height() >= f.view.height() * 0.9,
-        "prompt stays in view above the IME: drawer {drawer:?} view {:?}",
-        f.view
-    );
+    assert!(drawer.height() >= f.view.height() * 0.9, "prompt stays in view above the IME: drawer {drawer:?} view {:?}", f.view);
     assert_eq!(drawer.bottom(), f.view.bottom(), "drawer sits on the content bottom (above the IME inset)");
 }

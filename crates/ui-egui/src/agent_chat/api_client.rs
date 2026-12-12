@@ -1363,10 +1363,11 @@ impl Worker {
             if let Err(e) = self.control_call("ui.view", json!({"view": v})) {
                 return ToolOutput::plain(e, true);
             }
-            if v != "fit" && v != "home" {
-                if let Err(e) = self.control_call("ui.view", json!({"view": "fit"})) {
-                    return ToolOutput::plain(e, true);
-                }
+            if v != "fit"
+                && v != "home"
+                && let Err(e) = self.control_call("ui.view", json!({"view": "fit"}))
+            {
+                return ToolOutput::plain(e, true);
             }
         }
         let (w, h) = capture_dimensions(CAPTURE_VIEW_LONG_SIDE);
@@ -1527,11 +1528,7 @@ impl Worker {
                 {
                     // Geometry changed: hand the model a picture of the result (setting off by default).
                     let shot = self.capture_view_tool(json!({"view": "current"}));
-                    if shot.failed {
-                        output
-                    } else {
-                        merge_tool_outputs(output, shot)
-                    }
+                    if shot.failed { output } else { merge_tool_outputs(output, shot) }
                 } else {
                     output
                 };
@@ -1928,9 +1925,9 @@ impl Worker {
         let (url, headers) = self.post_headers_and_url(false);
         match self.post_to(url.clone(), headers.clone(), body) {
             Ok(r) => Ok(r),
-            Err(e) if should_try_alternate_url(&e) => self
-                .post_alternate(body, &headers, false)
-                .map_err(|alt_err| if alt_err.is_empty() { e } else { format!("{e}\n{alt_err}") }),
+            Err(e) if should_try_alternate_url(&e) => {
+                self.post_alternate(body, &headers, false).map_err(|alt_err| if alt_err.is_empty() { e } else { format!("{e}\n{alt_err}") })
+            }
             Err(e) => Err(e),
         }
     }
@@ -2124,11 +2121,7 @@ pub fn http_error(status: u16, body: &Value) -> String {
         413 => tr!("ui.ai_http_too_large"),
         _ => "",
     };
-    let queue = if matches!(status, 429 | 503) {
-        " (the server may only serve two requests at once; try again when a slot is free)"
-    } else {
-        ""
-    };
+    let queue = if matches!(status, 429 | 503) { " (the server may only serve two requests at once; try again when a slot is free)" } else { "" };
     format!(
         "HTTP {status}{}{}{}",
         if what.is_empty() { String::new() } else { format!(": {what}") },
@@ -2244,10 +2237,7 @@ pub fn map_tool(name: &str, args: &Value) -> Result<(String, Value), String> {
                 return Err("`id` is required".into());
             }
             let params = a.get("params").cloned().filter(Value::is_object).unwrap_or(json!({}));
-            Ok((
-                "engine.execute".into(),
-                json!({"command": id, "params": params, "verbose": false}),
-            ))
+            Ok(("engine.execute".into(), json!({"command": id, "params": params, "verbose": false})))
         }
         "batch" => {
             let commands = a.get("commands").and_then(Value::as_array).ok_or("`commands` must be a list")?;
@@ -2296,11 +2286,7 @@ fn tool_output_with_png(info: &Value, png: &[u8]) -> ToolOutput {
     if validated_tool_image("image/png", &data_base64).is_none() {
         return ToolOutput::plain(format!("{text}\n(render produced an invalid PNG)"), true);
     }
-    ToolOutput {
-        text,
-        images: vec![ToolImage { mime_type: "image/png".into(), data_base64 }],
-        failed: false,
-    }
+    ToolOutput { text, images: vec![ToolImage { mime_type: "image/png".into(), data_base64 }], failed: false }
 }
 
 fn capture_dimensions(long_side: u32) -> (u32, u32) {
@@ -4245,7 +4231,7 @@ mod tests {
                 base_url: base_url.into(),
                 alternate_base_url: String::new(),
                 fallback_enabled: true,
-            auto_attach_view: false,
+                auto_attach_view: false,
                 model: "model".into(),
                 key: None,
                 allow_insecure_http: false,
@@ -6217,7 +6203,7 @@ mod tests {
                 base_url: base_url.into(),
                 alternate_base_url: String::new(),
                 fallback_enabled: true,
-            auto_attach_view: false,
+                auto_attach_view: false,
                 model: model.into(),
                 allow_insecure_http: false,
                 key: Some("sk-k".into()),

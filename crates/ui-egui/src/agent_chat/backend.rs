@@ -309,11 +309,7 @@ pub fn read_sse_lines<R: std::io::Read + Send>(reader: R, on_line: &mut dyn FnMu
         let started = std::time::Instant::now();
         let mut got_line = false;
         loop {
-            let limit = if got_line {
-                STREAM_IDLE_TIMEOUT
-            } else {
-                STREAM_FIRST_TOKEN_TIMEOUT.saturating_sub(started.elapsed())
-            };
+            let limit = if got_line { STREAM_IDLE_TIMEOUT } else { STREAM_FIRST_TOKEN_TIMEOUT.saturating_sub(started.elapsed()) };
             if !got_line && limit.is_zero() {
                 return Err(tr!("ui.ai_stream_no_first_token").to_string());
             }

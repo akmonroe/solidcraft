@@ -13,10 +13,8 @@ use crate::ui_kit::{self, BackingTooltipExt as _, Container, Surface};
 
 /// The groups a tab's bar takes its buttons from first, and how many from each: what a part is
 /// started with. The tab's other buttons follow in the ribbon's order while there is room.
-const FIRST: &[(&str, &[(&str, usize)])] = &[
-    ("MODEL", &[("SKETCH", 1), ("CREATE", 3), ("MODIFY", 2)]),
-    ("SKETCH", &[("CREATE", 3), ("CONSTRAIN", 1), ("MODIFY", 1)]),
-];
+const FIRST: &[(&str, &[(&str, usize)])] =
+    &[("MODEL", &[("SKETCH", 1), ("CREATE", 3), ("MODIFY", 2)]), ("SKETCH", &[("CREATE", 3), ("CONSTRAIN", 1), ("MODIFY", 1)])];
 
 /// The least room a button of the bar takes along it.
 const SLOT: f32 = 56.0;
@@ -100,7 +98,8 @@ pub(crate) fn bar(app: &mut SolveApp, ui: &mut egui::Ui, frame: &Frame) {
         }
     }
     let more = place(slots - 1);
-    let look = Look { icon: Drawer::Tools.icon(), label: tr!("ui.app_bar_more"), enabled: true, on: app.phone.open() == Some(Drawer::Tools), accent: false };
+    let look =
+        Look { icon: Drawer::Tools.icon(), label: tr!("ui.app_bar_more"), enabled: true, on: app.phone.open() == Some(Drawer::Tools), accent: false };
     let more_clicked = slot(ui, more, &look).clicked();
     crate::scenario::publish_target("phone:more", more);
     if let Some((node, rect)) = run {
@@ -253,7 +252,8 @@ fn tile(ui: &mut egui::Ui, rect: Rect, item: &ui_kit::Item) -> egui::Response {
         painter.rect_filled(card, t.radius_lg, t.hover);
     }
     let opacity = if item.enabled { 1.0 } else { 0.4 };
-    let icon = Rect::from_center_size(pos2(card.center().x, card.top() + t.space_8 + t.space_14), vec2(t.space_24 + t.space_4, t.space_24 + t.space_4));
+    let icon =
+        Rect::from_center_size(pos2(card.center().x, card.top() + t.space_8 + t.space_14), vec2(t.space_24 + t.space_4, t.space_24 + t.space_4));
     ui_kit::icons::paint_icon(painter, icon, &item.icon, opacity);
     let galley = name(painter, &item.label, card.width() - t.space_4, 2, t.text);
     let at = pos2(card.center().x - galley.size().x / 2.0, icon.bottom() + t.space_4);

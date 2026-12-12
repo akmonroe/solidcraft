@@ -1847,9 +1847,7 @@ impl crate::SolveApp {
             // geometry and placement, so a later pop uses the saved window place.
             crate::agent_chat::poll(self, ui.ctx());
             let assistant_drawer = crate::phone::assistant_drawer_shown(self);
-            if (assistant_drawer || !phone)
-                && self.panel_runtime.as_ref().is_some_and(|integration| integration.production.is_some())
-            {
+            if (assistant_drawer || !phone) && self.panel_runtime.as_ref().is_some_and(|integration| integration.production.is_some()) {
                 crate::agent_chat::prepare_shared(self, ui.ctx());
             } else if !assistant_drawer {
                 self.agent_chat.panel_rect = None;

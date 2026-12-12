@@ -129,11 +129,17 @@ pickers (the Storage Access Framework), which also reach Google Drive and other 
 
 - **Open** shows the picker. The app copies the document into its own storage and opens the copy.
   A design opened this way stays linked to its document: **Save** writes the design and then copies
-  it back to the document picked.
+  it back to the document picked. The link and its access last across an app restart, so Save
+  writes the same document again.
 - **Save As** (and Save of a new design) asks where to save; the design stays linked to that
-  document from then on.
+  document from then on. Preferences › Design › Designs folder can remember a folder (Storage
+  Access Framework, including Google Drive): later saves of new files go straight there.
 - **Export** (STEP, STL, 3MF, OBJ, DXF and the rest) asks where to save, and the file goes there
-  once it is written. The status line ends with "Saved <name>".
+  once it is written. The status line ends with "Saved <name>". A remembered folder is used here too.
+- Copies run off the window thread, and the status line says which file is being copied. A write
+  keeps the previous document until the new bytes are written in full, and puts them back if the
+  write fails.
+- The start page lists recent designs, including ones opened from a document provider.
 - **Open with** and **Share** from a file manager or another app open the document in SolidCraft.
 - Settings, autosave copies, copies of opened documents, crash reports and the log are in the
   app's private storage (Settings › Apps › SolidCraft › Storage clears them).

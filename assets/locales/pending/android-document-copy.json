@@ -1,0 +1,26 @@
+{
+  "en": {
+    "android.document_copying": "Copying {name}…"
+  },
+  "de": {
+    "android.document_copying": "{name} wird kopiert…"
+  },
+  "ja": {
+    "android.document_copying": "{name} をコピーしています…"
+  },
+  "zh": {
+    "android.document_copying": "正在复制 {name}…"
+  },
+  "ar": {
+    "android.document_copying": "جارٍ نسخ {name}…"
+  },
+  "he": {
+    "android.document_copying": "מעתיק את {name}…"
+  },
+  "vi": {
+    "android.document_copying": "Đang sao chép {name}…"
+  },
+  "ko": {
+    "android.document_copying": "{name} 복사 중…"
+  }
+}

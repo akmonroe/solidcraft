@@ -148,9 +148,7 @@ pub fn run(app: AndroidApp) {
         event_loop_ready: Some(Box::new(|proxy| {
             let proxy = proxy.clone();
             crate::assistant::set_logic_wake(move || {
-                let _ = proxy.send_event(eframe::UserEvent::RunLogicNow {
-                    viewport_id: egui::ViewportId::ROOT,
-                });
+                let _ = proxy.send_event(eframe::UserEvent::RunLogicNow { viewport_id: egui::ViewportId::ROOT });
             });
             solidcraft_ui_egui::agent_chat::set_extra_wake(crate::assistant::wake_logic);
         })),
@@ -176,12 +174,16 @@ enum Copied {
     Saved { path: String, name: String, stamp: Stamp, result: Result<(), String> },
     /// An export copied to its document.
     Exported { path: PathBuf, name: String, result: Result<(), String> },
+    /// A new document created in the remembered folder.
+    Created { request: u32, name: String, uri: Option<String> },
 }
 
 /// What the status line says about a document.
 enum Notice {
     /// An export reached its document.
     Saved { name: String },
+    /// A copy is running (a slow provider such as Drive).
+    Copying { name: String },
     /// A document could not be copied in.
     Unreadable { name: String, reason: String },
     /// A linked design was saved in the app, but its document was not updated.
@@ -197,6 +199,7 @@ impl Notice {
         use solidcraft_ui_egui::tr;
         let (text, error) = match self {
             Notice::Saved { name } => (tr!(app, "ui.saved_to", path = &name), false),
+            Notice::Copying { name } => (tr!(app, "android.document_copying", name = &name), false),
             Notice::Unreadable { name, reason } => (tr!(app, "android.document_unreadable", name = &name, reason = &reason), true),
             Notice::NotWritten { name, reason } => (tr!(app, "android.document_not_written", name = &name, reason = &reason), true),
             Notice::ExportFailed { name, reason } | Notice::Failed { name, reason } => {
@@ -217,6 +220,10 @@ struct Documents {
     outgoing: Vec<Outgoing>,
     /// Paths being copied now (a save is not copied out twice at once).
     copying: Vec<PathBuf>,
+    /// The folder picker waiting for its answer.
+    folder_request: Option<u32>,
+    /// Names being copied, for the progress line.
+    copying_names: Vec<String>,
     done_tx: mpsc::Sender<Copied>,
     done_rx: mpsc::Receiver<Copied>,
     ctx: egui::Context,
@@ -248,6 +255,8 @@ impl Documents {
             links,
             outgoing: Vec::new(),
             copying: Vec::new(),
+            folder_request: None,
+            copying_names: Vec::new(),
             done_tx,
             done_rx,
             ctx: ctx.clone(),
@@ -271,6 +280,20 @@ impl Documents {
         Box::pin(answer)
     }
 
+    /// A folder to remember: later saves of new files go there without another picker.
+    fn pick_folder(&mut self) -> solidcraft_ui_egui::FilePickerFuture {
+        let (request, answer) = self.answers.ask(Purpose::Folder);
+        self.folder_request = Some(request);
+        java::pick_tree();
+        Box::pin(answer)
+    }
+
+    /// The tree picker answered.
+    fn folder_picked(&mut self, uri: Option<String>) {
+        let Some(request) = self.folder_request.take() else { return };
+        self.answers.answer(request, uri);
+    }
+
     /// Save As's and an export's picker: the engine writes a file of the app's, which goes to
     /// the document picked.
     fn pick_save(&mut self, name: &str, extensions: &[&str]) -> solidcraft_ui_egui::FilePickerFuture {
@@ -278,6 +301,22 @@ impl Documents {
         let ext = documents::extension(name).or_else(|| extensions.first().map(|e| e.to_string())).unwrap_or_default();
         let name = documents::safe_name(name, Some(&ext));
         let (request, answer) = self.answers.ask(if design { Purpose::SaveDesign } else { Purpose::Export });
+        // A remembered folder takes the new file directly, so Save can go to the shared folder.
+        // Creating it talks to the provider, so it runs off the window thread.
+        if !java::default_folder().is_empty() {
+            let done = self.done_tx.clone();
+            let ctx = self.ctx.clone();
+            let mime = documents::mime_for(&name).to_string();
+            let shown = name.clone();
+            let spawned = std::thread::Builder::new().name("document create".into()).spawn(move || {
+                let uri = java::create_in_folder(&shown, &mime);
+                let _ = done.send(Copied::Created { request, name: shown, uri });
+                ctx.request_repaint();
+            });
+            if spawned.is_ok() {
+                return Box::pin(answer);
+            }
+        }
         java::pick_save(request, &name, documents::mime_for(&name));
         Box::pin(answer)
     }
@@ -313,6 +352,9 @@ impl Documents {
                 self.save_links();
                 self.answers.answer(request, Some(text));
             }
+            Purpose::Folder => {
+                self.answers.answer(request, Some(uri));
+            }
             Purpose::Export => {
                 let name = documents::safe_name(&given, None);
                 let path = self.folders.outbox().join(request.to_string()).join(&name);
@@ -342,6 +384,7 @@ impl Documents {
         let done = self.done_tx.clone();
         let ctx = self.ctx.clone();
         self.copying.push(path.clone());
+        self.copying_names.push(name.clone());
         let job = path.clone();
         let spawned = std::thread::Builder::new().name("document in".into()).spawn(move || {
             let result = java::copy_in(&uri, &path);
@@ -361,6 +404,9 @@ impl Documents {
         let done = self.done_tx.clone();
         let ctx = self.ctx.clone();
         self.copying.push(path.clone());
+        if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+            self.copying_names.push(name.to_string());
+        }
         let job = path.clone();
         let spawned = std::thread::Builder::new().name("document out".into()).spawn(move || {
             let result = java::copy_out(&path, &uri);
@@ -411,6 +457,15 @@ impl Documents {
                             notices.push(Notice::Saved { name });
                         }
                         Err(why) => notices.push(Notice::NotWritten { name, reason: why }),
+                    }
+                }
+                Copied::Created { request, name, uri } => {
+                    if let Some(uri) = uri {
+                        let mut extra = Vec::new();
+                        self.picked(request, Some(uri), Some(name), &mut extra);
+                        notices.extend(extra);
+                    } else {
+                        java::pick_save(request, &name, documents::mime_for(&name));
                     }
                 }
                 Copied::Exported { path, name, result } => {
@@ -514,6 +569,8 @@ struct Shell {
     pending_resume: Option<Vec<solidcraft_engine::crash::Summary>>,
     /// Logic frames since `Shell::new`; resume runs once this is past the first paint.
     startup_frames: u8,
+    /// Designs folder as last seen, so a change can remember or forget the save folder.
+    seen_designs_folder: Option<String>,
 }
 
 /// How often the settings are compared with those written (they are written when they differ).
@@ -579,6 +636,7 @@ impl Shell {
             restoring: false,
             pending_resume: Some(crashed),
             startup_frames: 0,
+            seen_designs_folder: None,
         };
         shell.written_prefs = Some(shell.solve.prefs());
         if let Some((requested, previous)) = &shell.graphics.reverted {
@@ -589,6 +647,30 @@ impl Shell {
         }
         solidcraft_engine::crash::phase("first frame");
         Ok(shell)
+    }
+
+    /// Keep the remembered save folder in step with Preferences › Design › Designs folder.
+    /// A folder chosen there is a content URI. Clearing the setting forgets the folder, so the
+    /// next save asks where to put the file. Another folder browse does not change this setting.
+    fn sync_default_folder(&mut self) {
+        let current = self.solve.preferences.designs_folder.clone();
+        match &self.seen_designs_folder {
+            None => {
+                if current.starts_with("content://") {
+                    java::remember_default_folder(&current);
+                }
+                self.seen_designs_folder = Some(current);
+            }
+            Some(previous) if previous != &current => {
+                if current.starts_with("content://") {
+                    java::remember_default_folder(&current);
+                } else if current.is_empty() {
+                    java::clear_default_folder();
+                }
+                self.seen_designs_folder = Some(current);
+            }
+            _ => {}
+        }
     }
 
     /// Autosave, then what the run before left: its designs reopened, its unsaved changes
@@ -664,9 +746,7 @@ impl Shell {
     /// The 3D view's setup, a step a frame: the shader compile runs beside the window.
     fn gpu_step(&mut self) {
         use solidcraft_ui_egui::starting::{Poll, Worker};
-        let start = self.gpu.as_ref().and_then(|gpu| {
-            gpu.job.is_none().then(|| (gpu.rs.clone(), gpu.supported.clone(), gpu.depth_bits, gpu.samples))
-        });
+        let start = self.gpu.as_ref().and_then(|gpu| gpu.job.is_none().then(|| (gpu.rs.clone(), gpu.supported.clone(), gpu.depth_bits, gpu.samples)));
         if let Some((rs, supported, depth_bits, samples)) = start {
             let gpu_meshing = !self.solve.cpu_meshing;
             solidcraft_engine::crash::phase("viewport pipelines (shader compile)");
@@ -765,6 +845,10 @@ impl Shell {
                         self.docs.borrow_mut().picked(request, text("uri"), text("name"), &mut notices);
                     }
                 }
+                Some("folder") => {
+                    let uri = event.get("uri").and_then(serde_json::Value::as_str).map(str::to_string);
+                    self.docs.borrow_mut().folder_picked(uri);
+                }
                 Some("opened") => {
                     let text = |key: &str| event.get(key).and_then(serde_json::Value::as_str).unwrap_or_default().to_string();
                     let writable = event.get("writable").and_then(serde_json::Value::as_bool).unwrap_or(false);
@@ -790,7 +874,14 @@ impl Shell {
             }
         }
         let busy = self.solve.file_picker_busy();
-        self.docs.borrow_mut().tick(busy, &mut open, &mut notices);
+        {
+            let mut docs = self.docs.borrow_mut();
+            let names = std::mem::take(&mut docs.copying_names);
+            for name in names {
+                notices.push(Notice::Copying { name });
+            }
+            docs.tick(busy, &mut open, &mut notices);
+        }
         for file in open {
             log::info!("Android: opening {file}, which another app handed over");
             self.solve.open_chosen_file(&file);
@@ -891,11 +982,12 @@ impl Shell {
 
 /// The host services: the system's document pickers ([`Documents`]) and the graphics settings.
 fn services(docs: &Rc<RefCell<Documents>>, settings: &Path) -> Services {
-    let (open, save) = (docs.clone(), docs.clone());
+    let (open, save, folder) = (docs.clone(), docs.clone(), docs.clone());
     let secrets = std::sync::Arc::new(crate::agent_net::FileSecrets::new(settings.join("agent-keys.json")));
     Services {
         pick_open: Some(Box::new(move |filters: &[OpenFilter]| open.borrow_mut().pick_open(filters))),
         pick_save: Some(Box::new(move |name: &str, exts: &[&str]| save.borrow_mut().pick_save(name, exts))),
+        pick_folder: Some(Box::new(move |_current: &str| folder.borrow_mut().pick_folder())),
         graphics_path: Some(settings.join("graphics.json").to_string_lossy().into_owned()),
         agent_http: Some(std::sync::Arc::new(crate::agent_net::agent_http)),
         agent_http_stream: Some(std::sync::Arc::new(crate::agent_net::agent_http_stream)),
@@ -960,6 +1052,7 @@ impl eframe::App for Shell {
             solidcraft_ui_egui::agent_chat::approve(&mut self.solve, id, allow);
             crate::assistant::clear_approval_notice();
         }
+        self.sync_default_folder();
         self.solve.logic(ctx);
         if stop_now {
             // Tear down the FGS after logic so a still-Busy tick cannot re-promote it.
@@ -1095,10 +1188,7 @@ impl eframe::App for Shell {
 }
 
 fn assistant_busy(app: &SolveApp) -> bool {
-    matches!(
-        app.agent_chat.state(),
-        solidcraft_ui_egui::agent_chat::State::Busy | solidcraft_ui_egui::agent_chat::State::Starting
-    )
+    matches!(app.agent_chat.state(), solidcraft_ui_egui::agent_chat::State::Busy | solidcraft_ui_egui::agent_chat::State::Starting)
 }
 
 fn assistant_step(app: &SolveApp) -> String {

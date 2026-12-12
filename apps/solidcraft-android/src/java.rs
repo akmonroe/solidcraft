@@ -145,6 +145,53 @@ fn copy(method: &'static str, from: &str, to: &str) -> Result<(), String> {
     }
 }
 
+/// Ask for a folder to remember. The answer arrives as a "folder" event.
+pub fn pick_tree() {
+    call("pickTree", |env, class| env.call_static_method(class, jni_str!("pickTree"), jni_sig!("(I)V"), &[JValue::Int(0)]).map(drop));
+}
+
+/// The remembered folder, or empty.
+pub fn default_folder() -> String {
+    call("defaultFolder", |env, class| {
+        let text = env.call_static_method(class, jni_str!("defaultFolder"), jni_sig!("()Ljava/lang/String;"), &[])?.l()?;
+        string(env, text)
+    })
+    .flatten()
+    .unwrap_or_default()
+}
+
+/// Remember `uri` as the folder later saves of new files go to.
+pub fn remember_default_folder(uri: &str) {
+    call("rememberDefaultFolder", |env, class| {
+        let uri = env.new_string(uri)?;
+        env.call_static_method(class, jni_str!("rememberDefaultFolder"), jni_sig!("(Ljava/lang/String;)V"), &[JValue::Object(&uri)]).map(drop)
+    });
+}
+
+/// Forget the remembered folder, so the next save asks where to put the file.
+pub fn clear_default_folder() {
+    call("clearDefaultFolder", |env, class| env.call_static_method(class, jni_str!("clearDefaultFolder"), jni_sig!("()V"), &[]).map(drop));
+}
+
+/// Create `name` in the remembered folder. `None` when there is no folder or creation failed.
+pub fn create_in_folder(name: &str, mime: &str) -> Option<String> {
+    call("createInFolder", |env, class| {
+        let name = env.new_string(name)?;
+        let mime = env.new_string(mime)?;
+        let created = env
+            .call_static_method(
+                class,
+                jni_str!("createInFolder"),
+                jni_sig!("(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;"),
+                &[JValue::Object(&name), JValue::Object(&mime)],
+            )?
+            .l()?;
+        string(env, created)
+    })
+    .flatten()
+    .filter(|uri| !uri.is_empty())
+}
+
 /// Copy document `uri` into the file at `path` (blocks: call on a worker thread).
 pub fn copy_in(uri: &str, path: &std::path::Path) -> Result<(), String> {
     copy("copyIn", uri, &path.to_string_lossy())
@@ -195,16 +242,14 @@ pub fn ensure_notification_permission() {
 pub fn assistant_working(step: &str) {
     call("assistantWorking", |env, class| {
         let step = env.new_string(step)?;
-        env.call_static_method(class, jni_str!("assistantWorking"), jni_sig!("(Ljava/lang/String;)V"), &[JValue::Object(&step)])
-            .map(drop)
+        env.call_static_method(class, jni_str!("assistantWorking"), jni_sig!("(Ljava/lang/String;)V"), &[JValue::Object(&step)]).map(drop)
     });
 }
 
 pub fn assistant_progress(step: &str) {
     call("assistantProgress", |env, class| {
         let step = env.new_string(step)?;
-        env.call_static_method(class, jni_str!("assistantProgress"), jni_sig!("(Ljava/lang/String;)V"), &[JValue::Object(&step)])
-            .map(drop)
+        env.call_static_method(class, jni_str!("assistantProgress"), jni_sig!("(Ljava/lang/String;)V"), &[JValue::Object(&step)]).map(drop)
     });
 }
 
@@ -235,15 +280,11 @@ pub fn assistant_approval_needed(id: u64, title: &str) {
 }
 
 pub fn assistant_clear_approval() {
-    call("assistantClearApproval", |env, class| {
-        env.call_static_method(class, jni_str!("assistantClearApproval"), jni_sig!("()V"), &[]).map(drop)
-    });
+    call("assistantClearApproval", |env, class| env.call_static_method(class, jni_str!("assistantClearApproval"), jni_sig!("()V"), &[]).map(drop));
 }
 
 pub fn assistant_clear_finished() {
-    call("assistantClearFinished", |env, class| {
-        env.call_static_method(class, jni_str!("assistantClearFinished"), jni_sig!("()V"), &[]).map(drop)
-    });
+    call("assistantClearFinished", |env, class| env.call_static_method(class, jni_str!("assistantClearFinished"), jni_sig!("()V"), &[]).map(drop));
 }
 
 /// `SolidCraftActivity.nativeWake()`: the Activity queued an event, so the app takes a frame to
@@ -263,10 +304,7 @@ pub extern "system" fn Java_io_tangencylabs_solidcraft_SolidCraftActivity_native
 /// Notification Stop: set the cancel flag and wake a logic pass while the Activity is stopped.
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_io_tangencylabs_solidcraft_SolidCraftActivity_nativeAssistantStop(
-    _env: *mut jni::sys::JNIEnv,
-    _class: jni::sys::jclass,
-) {
+pub extern "system" fn Java_io_tangencylabs_solidcraft_SolidCraftActivity_nativeAssistantStop(_env: *mut jni::sys::JNIEnv, _class: jni::sys::jclass) {
     let _ = std::panic::catch_unwind(|| {
         crate::assistant::request_stop();
     });
