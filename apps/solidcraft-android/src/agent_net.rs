@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use solidcraft_ui_egui::agent_chat::backend::{HttpRequest, HttpStreamResponse, Secrets};
+use solidcraft_ui_egui::agent_chat::tool_fail_log::{FailedToolEntry, FailedToolStore};
 
 /// API keys for agents, stored as JSON `{"agent_id":"key"}` in app-private settings (never logged).
 pub struct FileSecrets {
@@ -106,6 +107,38 @@ pub fn agent_http_stream(r: &HttpRequest, on_line: &mut dyn FnMut(&str) -> bool)
     }
 }
 
+/// Failed tool commands next to agent-keys.json.
+pub struct FileFailedTools {
+    path: PathBuf,
+}
+
+impl FileFailedTools {
+    pub fn new(path: PathBuf) -> FileFailedTools {
+        FileFailedTools { path }
+    }
+}
+
+impl FailedToolStore for FileFailedTools {
+    fn load(&self) -> Result<Vec<FailedToolEntry>, String> {
+        if !self.path.is_file() {
+            return Ok(Vec::new());
+        }
+        let bytes = std::fs::read(&self.path).map_err(|e| e.to_string())?;
+        if bytes.is_empty() {
+            return Ok(Vec::new());
+        }
+        serde_json::from_slice(&bytes).map_err(|e| e.to_string())
+    }
+
+    fn save(&self, entries: &[FailedToolEntry]) -> Result<(), String> {
+        if let Some(parent) = self.path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let bytes = serde_json::to_vec(entries).map_err(|e| e.to_string())?;
+        crate::write_atomic(&self.path, &bytes).map_err(|e| e.to_string())
+    }
+}
+
 /// Default API agents on a fresh install when nothing is configured yet. When agents are already
 /// stored, an untouched 0.58.x gtrpro seed is moved onto the logging proxy (see [`crate::agent_seed`]).
 pub fn seed_default_agents(solve: &mut solidcraft_ui_egui::SolveApp) {
@@ -127,6 +160,7 @@ pub fn seed_default_agents(solve: &mut solidcraft_ui_egui::SolveApp) {
         key: true,
         // The proxy is HTTPS; the alternate direct endpoint is HTTP, so consent stays on.
         allow_insecure_http: true,
+        max_steps: solidcraft_ui_egui::agent_chat::agents::DEFAULT_MAX_STEPS,
         ..Default::default()
     });
     solve.preferences.agents.push(AgentConfig {
@@ -136,13 +170,11 @@ pub fn seed_default_agents(solve: &mut solidcraft_ui_egui::SolveApp) {
         base_url: "https://api.openai.com/v1".into(),
         model: "gpt-4o".into(),
         key: true,
+        max_steps: solidcraft_ui_egui::agent_chat::agents::DEFAULT_MAX_STEPS,
         ..Default::default()
     });
     if solve.preferences.agent_default.is_empty() {
         solve.preferences.agent_default = GTRPRO_ID.into();
-    }
-    if solve.preferences.agent_chat_turn_limit == 0 {
-        solve.preferences.agent_chat_turn_limit = 25;
     }
     solve.preferences.ai_features = true;
     if let Some(secrets) = &solve.services.secrets

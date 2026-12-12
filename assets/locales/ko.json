@@ -7205,7 +7205,7 @@
   "ui.agent_chat_key_in_env": "키 설정됨",
   "ui.agent_chat_last_missing": "마지막으로 사용한 에이전트({agent})를 더 이상 사용할 수 없습니다. 에이전트를 선택한 다음 다시 시도를 누르세요.",
   "ui.agent_chat_left": "왼쪽",
-  "ui.agent_chat_limit": "에이전트가 메시지당 변경 한도 {limit}에 도달했습니다. 계속하게 하려면 메시지를 하나 더 보내세요.",
+  "ui.agent_chat_limit": "에이전트가 이 요청의 {limit}단계 한도에 도달했습니다. 계속을 눌러 다음 묶음을 시작하세요.",
   "ui.agent_chat_login_found": "로그인 정보 있음",
   "ui.agent_chat_minimize": "얇은 막대로 최소화",
   "ui.agent_chat_mode_all": "모두",

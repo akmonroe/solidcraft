@@ -93,7 +93,6 @@ impl Protocol {
         }
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn service_tiers(self, base_url: &str, responses: bool) -> &'static [ServiceTier] {
         match self {
             Protocol::OpenAi if responses && !is_opencode_go(base_url) => &[ServiceTier::Default, ServiceTier::Fast, ServiceTier::Ultrafast],
@@ -183,6 +182,9 @@ pub struct AgentConfig {
     pub reasoning_effort: String,
     /// OpenAI-compatible API: use Responses instead of Chat Completions.
     pub openai_responses: bool,
+    /// How many design-changing tool steps one user request may take before Continue is needed
+    /// (clamped to [`MIN_MAX_STEPS`]..=[`MAX_MAX_STEPS`] where it is used).
+    pub max_steps: u32,
 }
 
 impl Default for AgentConfig {
@@ -201,6 +203,7 @@ impl Default for AgentConfig {
             request_timeout_s: DEFAULT_REQUEST_TIMEOUT_S,
             reasoning_effort: String::new(),
             openai_responses: false,
+            max_steps: DEFAULT_MAX_STEPS,
         }
     }
 }
@@ -212,6 +215,13 @@ pub const MIN_REQUEST_TIMEOUT_S: u64 = 30;
 /// The longest request timeout an endpoint can have (an hour).
 pub const MAX_REQUEST_TIMEOUT_S: u64 = 3600;
 
+/// Default max design-changing steps per user request (Continue opens another batch).
+pub const DEFAULT_MAX_STEPS: u32 = 60;
+/// Fewest steps an agent may be given per request.
+pub const MIN_MAX_STEPS: u32 = 5;
+/// Most steps an agent may be given per request.
+pub const MAX_MAX_STEPS: u32 = 200;
+
 /// A request timeout in range: seconds from a preferences file, the dialog or the control
 /// channel, rounded and clamped; anything not a finite number is the default.
 pub fn request_timeout_s(secs: f64) -> u64 {
@@ -220,6 +230,17 @@ pub fn request_timeout_s(secs: f64) -> u64 {
     }
     // Clamped first, so the cast is exact.
     secs.round().clamp(MIN_REQUEST_TIMEOUT_S as f64, MAX_REQUEST_TIMEOUT_S as f64) as u64
+}
+
+/// A max-steps value in range: from a preferences file, the dialog or the control channel;
+/// anything out of range is clamped.
+pub fn max_steps(raw: u32) -> u32 {
+    raw.clamp(MIN_MAX_STEPS, MAX_MAX_STEPS)
+}
+
+/// The running agent's max steps, or [`DEFAULT_MAX_STEPS`] when it is not a stored agent.
+pub fn max_steps_for(preferences: &crate::prefs::Prefs, agent_id: &str) -> u32 {
+    preferences.agents.iter().find(|a| a.id == agent_id).map(|a| max_steps(a.max_steps)).unwrap_or(DEFAULT_MAX_STEPS)
 }
 
 /// The longest reasoning effort an endpoint can be given (no provider names one near this).
@@ -256,6 +277,8 @@ pub struct Entry {
     pub reasoning_effort: String,
     /// OpenAI-compatible API: use Responses instead of Chat Completions.
     pub openai_responses: bool,
+    /// Max design-changing steps per user request (in range).
+    pub max_steps: u32,
     /// Found installed, but its program didn't start when asked its version: why (#9034).
     pub problem: Option<String>,
     /// Found installed: the command that installs it again.
@@ -280,11 +303,11 @@ impl Entry {
             request_timeout_s: c.request_timeout_s.clamp(MIN_REQUEST_TIMEOUT_S, MAX_REQUEST_TIMEOUT_S),
             reasoning_effort: reasoning_effort(&c.reasoning_effort),
             openai_responses: c.kind == Kind::Api && c.openai_responses && !is_opencode_go(&c.base_url),
+            max_steps: max_steps(c.max_steps),
             problem: None,
             install: "",
         }
     }
-    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn service_tiers(&self) -> &'static [ServiceTier] {
         self.kind.protocol().map_or(&[], |protocol| protocol.service_tiers(&self.base_url, self.openai_responses))
     }
@@ -342,6 +365,7 @@ pub(super) fn entries_with(
             request_timeout_s: DEFAULT_REQUEST_TIMEOUT_S,
             reasoning_effort: String::new(),
             openai_responses: false,
+            max_steps: DEFAULT_MAX_STEPS,
             problem: f.problem.clone(),
             install: f.install,
         }));
@@ -718,5 +742,29 @@ mod tests {
         assert_eq!(Entry::from_config(&saved).reasoning_effort, "max");
         let wild: AgentConfig = serde_json::from_str(&format!(r#"{{"id":"api-3","kind":"api","reasoning_effort":"{}"}}"#, "y".repeat(500))).unwrap();
         assert_eq!(Entry::from_config(&wild).reasoning_effort.chars().count(), MAX_REASONING_EFFORT_LEN);
+    }
+
+    #[test]
+    fn max_steps_defaults_to_sixty_migrates_and_clamps() {
+        assert_eq!(AgentConfig::default().max_steps, DEFAULT_MAX_STEPS);
+        assert_eq!(max_steps(1), MIN_MAX_STEPS);
+        assert_eq!(max_steps(5), 5);
+        assert_eq!(max_steps(60), 60);
+        assert_eq!(max_steps(200), MAX_MAX_STEPS);
+        assert_eq!(max_steps(9999), MAX_MAX_STEPS);
+        // Older preferences files have no field: the new default.
+        let old: AgentConfig = serde_json::from_str(r#"{"id":"api-1","kind":"api","base_url":"http://localhost:11434/v1","model":"m"}"#).unwrap();
+        assert_eq!(old.max_steps, DEFAULT_MAX_STEPS);
+        let wild: AgentConfig = serde_json::from_str(r#"{"id":"api-2","kind":"api","max_steps":999}"#).unwrap();
+        assert_eq!(Entry::from_config(&wild).max_steps, MAX_MAX_STEPS);
+        let saved = AgentConfig { id: "api-3".into(), kind: Kind::Api, max_steps: 90, ..Default::default() };
+        let back: AgentConfig = serde_json::from_value(serde_json::to_value(&saved).unwrap()).unwrap();
+        assert_eq!(back, saved);
+        let mut prefs = crate::prefs::Prefs::default();
+        assert_eq!(max_steps_for(&prefs, "missing"), DEFAULT_MAX_STEPS);
+        prefs.agents.push(AgentConfig { id: "a".into(), max_steps: 12, ..Default::default() });
+        assert_eq!(max_steps_for(&prefs, "a"), 12);
+        prefs.agents[0].max_steps = 1;
+        assert_eq!(max_steps_for(&prefs, "a"), MIN_MAX_STEPS);
     }
 }
