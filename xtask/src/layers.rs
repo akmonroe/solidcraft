@@ -110,6 +110,8 @@ pub const TABLE: &[(&str, Class)] = &[
     ("craft-plugin-wasm", Class::Shared),
     // the one embedded script runtime: Rhai in a sandbox, app-agnostic like craft-plugin (docs/design/scripting.md)
     ("craft-script", Class::Shared),
+    // Android NativeActivity host (IME, SAF, FGS, assistant HTTPS): SolidCraft and FieldCraft share it
+    ("craft-android", Class::Shared),
     // the sRGB transfer rule and the surface-analysis palette, read by the renderer and the theme (#13291)
     ("color", Class::Shared),
     // palette-role icon SVG parsing shared by the renderer and plugin validation (no UI toolkit)
@@ -1246,6 +1248,7 @@ mod tests {
     fn plugin_crates_are_shared_and_may_use_each_other() {
         assert_eq!(classify("craft-plugin"), Some(Class::Shared));
         assert_eq!(classify("craft-plugin-wasm"), Some(Class::Shared));
+        assert_eq!(classify("craft-android"), Some(Class::Shared));
         let g =
             [c("craft-plugin", &[("serde", Normal, false)]), c("craft-plugin-wasm", &[("craft-plugin", Normal, true), ("wasmtime", Normal, false)])];
         assert!(check(&g).is_empty());

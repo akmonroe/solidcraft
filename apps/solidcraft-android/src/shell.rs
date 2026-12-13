@@ -15,12 +15,17 @@ use solidcraft_ui_egui::toolbar::HeaderLayout;
 use solidcraft_ui_egui::{OpenFilter, Services, SolveApp};
 use winit::platform::android::activity::AndroidApp;
 
-use crate::documents::{self, Answers, Links, Outgoing, Purpose, Stamp, State};
-use crate::graphics;
-use crate::insets::Insets;
-use crate::keyboard::{self, Typed, Visibility};
+use craft_android::assistant;
+use craft_android::documents::{self, Answers, Links, Outgoing, Purpose, Stamp, State};
+use craft_android::graphics;
+use craft_android::insets::Insets;
+use craft_android::keyboard::{self, Typed, Visibility};
+use craft_android::resume;
+
+use crate::java;
+use crate::logcat;
 use crate::pointers::Pointers;
-use crate::{java, logcat, resume};
+use crate::tls_keys;
 
 /// The interface scale a phone-sized window starts with: body text of 12 points reads at about 14 dp.
 const PHONE_SCALE: f32 = 1.15;
@@ -105,9 +110,6 @@ pub fn run(app: AndroidApp) {
         AndroidApp::sdk_version(),
         folders.private.display()
     );
-    if let Err(e) = java::init() {
-        log::error!("Android: the Activity cannot be called: {e}");
-    }
     solidcraft_ui_kit::set_clipboard_reader(java::clipboard);
     // Android's many GPU drivers are where an evaluation that compiles has been seen to evaluate
     // curved faces wrongly (#17952): a device's is checked against the kernel's before it is used.
@@ -147,10 +149,11 @@ pub fn run(app: AndroidApp) {
         // Assistant tool waits + HTTP rounds wake a logic pass even after Suspended drops the window.
         event_loop_ready: Some(Box::new(|proxy| {
             let proxy = proxy.clone();
-            crate::assistant::set_logic_wake(move || {
+            assistant::set_logic_wake(move || {
                 let _ = proxy.send_event(eframe::UserEvent::RunLogicNow { viewport_id: egui::ViewportId::ROOT });
             });
-            solidcraft_ui_egui::agent_chat::set_extra_wake(crate::assistant::wake_logic);
+            assistant::set_away_hook(solidcraft_ui_egui::agent_chat::set_background_capture_skip);
+            solidcraft_ui_egui::agent_chat::set_extra_wake(assistant::wake_logic);
         })),
         ..Default::default()
     };
@@ -586,7 +589,7 @@ impl Shell {
     ) -> Result<Shell, Box<dyn std::error::Error + Send + Sync>> {
         solidcraft_engine::crash::phase("app setup");
         java::set_wake(&cc.egui_ctx);
-        crate::assistant::clear_stale_finished();
+        assistant::clear_stale_finished();
         solidcraft_ui_egui::install_logic_input_guard(&cc.egui_ctx);
         solidcraft_ui_egui::fonts::setup_bundled_fonts(&cc.egui_ctx);
         solidcraft_ui_egui::fonts::load_system_fonts_in_background(&cc.egui_ctx);
@@ -861,7 +864,7 @@ impl Shell {
                 Some("assistant_stop") => {
                     log::info!("Android: assistant stop from notification");
                     solidcraft_ui_egui::agent_chat::cancel(&mut self.solve);
-                    crate::assistant::finish_forced(false, "Assistant cancelled.");
+                    assistant::finish_forced(false, "Assistant cancelled.");
                     self.assistant_was_busy = false;
                     self.assistant_idle_since = None;
                 }
@@ -870,7 +873,7 @@ impl Shell {
                     let allow = event.get("allow").and_then(serde_json::Value::as_bool).unwrap_or(false);
                     log::info!("Android: assistant approval id={id} allow={allow}");
                     solidcraft_ui_egui::agent_chat::approve(&mut self.solve, id, allow);
-                    crate::assistant::clear_approval_notice();
+                    assistant::clear_approval_notice();
                 }
                 _ => {}
             }
@@ -1047,21 +1050,21 @@ impl eframe::App for Shell {
             ctx.request_repaint();
         }
         // Notification Stop / Allow / Deny: apply even when raw_input_hook did not run yet.
-        let stop_now = crate::assistant::take_stop_requested();
+        let stop_now = assistant::take_stop_requested();
         if stop_now {
             log::info!("Android: assistant stop (native flag)");
             solidcraft_ui_egui::agent_chat::cancel(&mut self.solve);
         }
-        if let Some((id, allow)) = crate::assistant::take_approval() {
+        if let Some((id, allow)) = assistant::take_approval() {
             log::info!("Android: assistant approval id={id} allow={allow} (native)");
             solidcraft_ui_egui::agent_chat::approve(&mut self.solve, id, allow);
-            crate::assistant::clear_approval_notice();
+            assistant::clear_approval_notice();
         }
         self.sync_default_folder();
         self.solve.logic(ctx);
         if stop_now {
             // Tear down the FGS after logic so a still-Busy tick cannot re-promote it.
-            crate::assistant::finish_forced(false, "Assistant cancelled.");
+            assistant::finish_forced(false, "Assistant cancelled.");
             self.assistant_was_busy = false;
             self.assistant_idle_since = None;
         } else {
@@ -1119,7 +1122,7 @@ impl eframe::App for Shell {
         let ctx = ui.ctx().clone();
         // A paint pass means the window is back: leave the background journal state.
         if std::mem::take(&mut self.away) {
-            crate::assistant::set_away(false);
+            assistant::set_away(false);
             solidcraft_engine::crash::background(false);
         }
         self.on_first_start(&ctx);
@@ -1162,21 +1165,21 @@ impl eframe::App for Shell {
         // Android ends apps in the background without notice: that is no crash to report.
         solidcraft_engine::crash::background(true);
         self.away = true;
-        crate::assistant::set_away(true);
+        assistant::set_away(true);
         // Headless captures must not need a visible surface while Suspended.
         solidcraft_ui_egui::gpu::install_cpu_picture_renderer();
         let busy = assistant_busy(&self.solve);
         if self.assistant_was_busy || busy {
-            crate::assistant::start_working(&assistant_step(&self.solve));
-            crate::assistant::wake_logic();
+            assistant::start_working(&assistant_step(&self.solve));
+            assistant::wake_logic();
         }
-        log::info!("Android: state saved for the background ({} thread-local keys in use)", crate::tls_keys::in_use());
+        log::info!("Android: state saved for the background ({} thread-local keys in use)", tls_keys::in_use());
         log::logger().flush();
     }
 
     fn on_exit(&mut self) {
-        if crate::assistant::fgs_up() {
-            crate::assistant::finish(false, "SolidCraft closed while the assistant was working.");
+        if assistant::fgs_up() {
+            assistant::finish(false, "SolidCraft closed while the assistant was working.");
         }
         let app = &mut self.solve;
         solidcraft_ui_egui::save_job::tick(app, true);
@@ -1255,9 +1258,9 @@ impl Shell {
         let busy = assistant_busy(&self.solve);
         let now = Instant::now();
         if let Some((id, title)) = pending_approval(&self.solve) {
-            crate::assistant::notify_approval(id, &title);
+            assistant::notify_approval(id, &title);
         } else {
-            crate::assistant::clear_approval_notice();
+            assistant::clear_approval_notice();
         }
         if busy {
             self.assistant_idle_since = None;
@@ -1266,9 +1269,9 @@ impl Shell {
             }
             let step = assistant_step(&self.solve);
             if !self.assistant_was_busy {
-                crate::assistant::start_working(&step);
+                assistant::start_working(&step);
             } else {
-                crate::assistant::update_progress(&step);
+                assistant::update_progress(&step);
             }
             self.assistant_was_busy = true;
             return;
@@ -1287,7 +1290,7 @@ impl Shell {
         if ready_to_finish {
             let ok = !stopped && self.solve.agent_chat.state() != solidcraft_ui_egui::agent_chat::State::Failed;
             let summary = assistant_finish_summary(&self.solve, ok);
-            crate::assistant::finish(ok, &summary);
+            assistant::finish(ok, &summary);
             self.assistant_was_busy = false;
             self.assistant_idle_since = None;
         }

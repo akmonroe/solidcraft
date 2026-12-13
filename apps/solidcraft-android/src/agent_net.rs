@@ -1,117 +1,72 @@
-//! HTTP and secret storage for the in-app AI assistant on Android (the desktop uses the system
-//! keychain in `apps/solidcraft/src/main.rs`).
+//! SolidCraft Android assistant transport: [`craft_android::agent_http`] adapted to the chat
+//! backend types, plus the product's default agent seed (gtrpro / hosted).
+//!
+//! Tool lists stay in SolidCraft's in-process control/MCP path (`agent_chat`), not in craft-android.
 
-use std::collections::HashMap;
-use std::path::PathBuf;
-use std::time::Duration;
-
+use solidcraft_ui_egui::SolveApp;
 use solidcraft_ui_egui::agent_chat::backend::{HttpRequest, HttpStreamResponse, Secrets};
+
+pub use craft_android::agent_http::{FileSecrets as CraftFileSecrets, set_user_agent};
 
 /// Failed tool commands next to agent-keys.json (atomic JSON under app settings).
 pub use solidcraft_ui_egui::agent_chat::tool_fail_log::JsonFileStore as FileFailedTools;
 
-/// API keys for agents, stored as JSON `{"agent_id":"key"}` in app-private settings (never logged).
+/// Context-window compaction used by the shared API client (prefs: Assistant agent settings).
+pub use solidcraft_ui_egui::agent_chat::compact;
+
+/// API keys for agents, stored via [`craft_android::agent_http::FileSecrets`].
 pub struct FileSecrets {
-    path: PathBuf,
+    inner: CraftFileSecrets,
 }
 
 impl FileSecrets {
-    pub fn new(path: PathBuf) -> FileSecrets {
-        FileSecrets { path }
-    }
-
-    fn read_map(&self) -> Result<HashMap<String, String>, String> {
-        if !self.path.is_file() {
-            return Ok(HashMap::new());
-        }
-        let bytes = std::fs::read(&self.path).map_err(|e| e.to_string())?;
-        if bytes.is_empty() {
-            return Ok(HashMap::new());
-        }
-        serde_json::from_slice(&bytes).map_err(|e| e.to_string())
-    }
-
-    fn write_map(&self, map: &HashMap<String, String>) -> Result<(), String> {
-        if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
-        let bytes = serde_json::to_vec(map).map_err(|e| e.to_string())?;
-        crate::write_atomic(&self.path, &bytes).map_err(|e| e.to_string())
+    pub fn new(path: std::path::PathBuf) -> FileSecrets {
+        FileSecrets { inner: CraftFileSecrets::new(path) }
     }
 }
 
 impl Secrets for FileSecrets {
     fn get(&self, id: &str) -> Result<Option<String>, String> {
-        Ok(self.read_map()?.get(id).cloned())
+        self.inner.get(id)
     }
 
     fn set(&self, id: &str, secret: &str) -> Result<(), String> {
-        let mut map = self.read_map()?;
-        map.insert(id.to_string(), secret.to_string());
-        self.write_map(&map)
+        self.inner.set(id, secret)
     }
 
     fn delete(&self, id: &str) -> Result<(), String> {
-        let mut map = self.read_map()?;
-        map.remove(id);
-        self.write_map(&map)
+        self.inner.delete(id)
     }
 }
 
-fn agent_http_response(r: &HttpRequest) -> Result<ureq::http::Response<ureq::Body>, String> {
-    let tls = ureq::tls::TlsConfig::builder()
-        .root_certs(ureq::tls::RootCerts::WebPki)
-        .unversioned_rustls_crypto_provider(std::sync::Arc::new(rustls::crypto::ring::default_provider()))
-        .build();
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .tls_config(tls)
-        .http_status_as_error(false)
-        .timeout_global(Some(Duration::from_secs(r.timeout_s.clamp(1, 3600))))
-        .timeout_connect(Some(Duration::from_secs(10)))
-        .user_agent("SolidCraft")
-        .max_redirects(0)
-        .build()
-        .into();
-    if r.method == "POST" {
-        let mut req = agent.post(&r.url);
-        for (k, v) in &r.headers {
-            req = req.header(k, v);
-        }
-        req.send(r.body.as_deref().unwrap_or_default())
-    } else {
-        let mut req = agent.get(&r.url);
-        for (k, v) in &r.headers {
-            req = req.header(k, v);
-        }
-        req.call()
+fn to_craft(r: &HttpRequest) -> craft_android::agent_http::Request {
+    craft_android::agent_http::Request {
+        method: r.method.to_string(),
+        url: r.url.clone(),
+        headers: r.headers.clone(),
+        body: r.body.clone(),
+        timeout_s: r.timeout_s,
     }
-    .map_err(|e| e.to_string())
 }
 
 pub fn agent_http(r: &HttpRequest) -> Result<(u16, Vec<u8>), String> {
-    let mut response = agent_http_response(r)?;
-    let status = response.status().as_u16();
-    let body = response.body_mut().with_config().limit(16 << 20).read_to_vec().map_err(|e| e.to_string())?;
-    Ok((status, body))
+    let response = craft_android::agent_http::request(&to_craft(r))?;
+    Ok((response.status, response.body))
 }
 
 pub fn agent_http_stream(r: &HttpRequest, on_line: &mut dyn FnMut(&str) -> bool) -> Result<HttpStreamResponse, String> {
-    let mut response = agent_http_response(r)?;
-    let status = response.status().as_u16();
-    let content_type = response.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
-    if status == 200 && content_type.to_ascii_lowercase().contains("text/event-stream") {
-        let reader = response.body_mut().with_config().limit(64 << 20).reader();
-        solidcraft_ui_egui::agent_chat::backend::read_sse_lines(reader, on_line)?;
-        Ok(HttpStreamResponse { status, content_type, streamed: true, body: Vec::new() })
-    } else {
-        let body = response.body_mut().with_config().limit(16 << 20).read_to_vec().map_err(|e| e.to_string())?;
-        Ok(HttpStreamResponse { status, content_type, streamed: false, body })
-    }
+    let response = craft_android::agent_http::request_stream(&to_craft(r), on_line)?;
+    Ok(HttpStreamResponse {
+        status: response.status,
+        content_type: response.content_type,
+        streamed: response.streamed,
+        body: response.body,
+    })
 }
 
 /// Default API agents on a fresh install when nothing is configured yet. When agents are already
 /// stored, an untouched 0.58.x gtrpro seed is moved onto the logging proxy (see [`crate::agent_seed`]).
-pub fn seed_default_agents(solve: &mut solidcraft_ui_egui::SolveApp) {
+pub fn seed_default_agents(solve: &mut SolveApp) {
     use crate::agent_seed::{self, GTRPRO_ID};
     use solidcraft_ui_egui::agent_chat::agents::{AgentConfig, Kind};
 
@@ -128,7 +83,6 @@ pub fn seed_default_agents(solve: &mut solidcraft_ui_egui::SolveApp) {
         alternate_base_url: gtrpro.alternate_base_url.into(),
         model: "flash-next".into(),
         key: true,
-        // The proxy is HTTPS; the alternate direct endpoint is HTTP, so consent stays on.
         allow_insecure_http: true,
         max_steps: solidcraft_ui_egui::agent_chat::agents::DEFAULT_MAX_STEPS,
         ..Default::default()
@@ -155,8 +109,6 @@ pub fn seed_default_agents(solve: &mut solidcraft_ui_egui::SolveApp) {
     log::info!("Android: seeded default AI assistant agents");
 }
 
-/// Move an untouched 0.58.x gtrpro seed onto the logging proxy. A user-edited agent is left alone.
-/// The direct `:8000` URL becomes the alternate so a connect failure retries there once.
 fn migrate_seeded_gtrpro(agents: &mut [solidcraft_ui_egui::agent_chat::agents::AgentConfig]) {
     for agent in agents {
         let Some(urls) = crate::agent_seed::migrate_gtrpro_urls(&agent.id, &agent.base_url) else {

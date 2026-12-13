@@ -4,6 +4,13 @@
 desktop (the start page, sketches, features, the timeline, the 3D view, export), drawn with wgpu
 on Vulkan, or on OpenGL ES where Vulkan fails. It is an APK to sideload; it is not on an app store.
 
+Shared host logic lives in `crates/craft-android` (IME insets, SAF document rules, foreground
+service / notification state, assistant HTTPS with webpki roots). The app crate is a thin
+NativeActivity entry around `SolveApp`: JNI into the Activity, logcat, pthread TLS wrap, agent
+seeding, and the Java Activity / manifest stay there. Products register a
+`craft_android::assistant::NotificationHost` for FGS calls. Assistant **tools** stay on
+SolidCraft's in-process control/MCP command set, not in `craft-android`.
+
 ## Building the APK
 
 Linux (x86_64) with a JDK 17 or newer, `curl`, `unzip` and `zip`, and Rust from `rustup` (the
@@ -44,7 +51,8 @@ crash reports name the functions.
 `cargo xtask android` runs clippy for both Android targets: the app's code is behind
 `cfg(target_os = "android")`, which a host clippy never compiles. Its platform-neutral parts
 (the keyboard's events and visibility, the screen insets, documents, what a start reopens, the
-graphics choice, the thread-local keys) are tested on the host: `cargo test -p solidcraft-android`.
+graphics choice, the thread-local keys) are tested on the host:
+`cargo test -p craft-android --lib` and `cargo test -p solidcraft-android`.
 
 ### Toolchain
 
