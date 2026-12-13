@@ -24,6 +24,7 @@ pub mod agents;
 mod api_client;
 pub mod attach;
 pub mod backend;
+pub(crate) mod compact;
 pub(crate) mod bridge;
 pub mod context;
 #[cfg(not(target_arch = "wasm32"))]
@@ -1873,6 +1874,7 @@ pub(crate) fn connect_on(
                         openai_responses: entry.openai_responses,
                         fallback_enabled: preferences.agent_fallback_profile,
                         auto_attach_view: preferences.agent_auto_attach_view,
+                    context_window: agents::context_window(entry.context_window),
                     },
                     start,
                 )
@@ -2051,6 +2053,7 @@ fn start_model_probe(entry: &agents::Entry, services: &crate::Services, ctx: &eg
                     openai_responses: entry.openai_responses,
                     fallback_enabled: true,
                     auto_attach_view: false,
+                context_window: agents::context_window(entry.context_window),
                 },
                 start,
             )

@@ -185,6 +185,9 @@ pub struct AgentConfig {
     /// How many design-changing tool steps one user request may take before Continue is needed
     /// (clamped to [`MIN_MAX_STEPS`]..=[`MAX_MAX_STEPS`] where it is used).
     pub max_steps: u32,
+    /// API: the model's context window in tokens (clamped by [`context_window`]; `0` → default).
+    #[serde(default)]
+    pub context_window: u64,
 }
 
 impl Default for AgentConfig {
@@ -204,6 +207,7 @@ impl Default for AgentConfig {
             reasoning_effort: String::new(),
             openai_responses: false,
             max_steps: DEFAULT_MAX_STEPS,
+            context_window: super::compact::DEFAULT_CONTEXT_WINDOW,
         }
     }
 }
@@ -236,6 +240,11 @@ pub fn request_timeout_s(secs: f64) -> u64 {
 /// anything out of range is clamped.
 pub fn max_steps(raw: u32) -> u32 {
     raw.clamp(MIN_MAX_STEPS, MAX_MAX_STEPS)
+}
+
+/// A context-window value in range for an API agent (`0` → the default 131072).
+pub fn context_window(raw: u64) -> u64 {
+    super::compact::context_window(raw)
 }
 
 /// The running agent's max steps, or [`DEFAULT_MAX_STEPS`] when it is not a stored agent.
@@ -279,6 +288,8 @@ pub struct Entry {
     pub openai_responses: bool,
     /// Max design-changing steps per user request (in range).
     pub max_steps: u32,
+    /// API: context window in tokens (in range).
+    pub context_window: u64,
     /// Found installed, but its program didn't start when asked its version: why (#9034).
     pub problem: Option<String>,
     /// Found installed: the command that installs it again.
@@ -304,6 +315,7 @@ impl Entry {
             reasoning_effort: reasoning_effort(&c.reasoning_effort),
             openai_responses: c.kind == Kind::Api && c.openai_responses && !is_opencode_go(&c.base_url),
             max_steps: max_steps(c.max_steps),
+            context_window: context_window(c.context_window),
             problem: None,
             install: "",
         }
@@ -366,6 +378,7 @@ pub(super) fn entries_with(
             reasoning_effort: String::new(),
             openai_responses: false,
             max_steps: DEFAULT_MAX_STEPS,
+            context_window: super::compact::DEFAULT_CONTEXT_WINDOW,
             problem: f.problem.clone(),
             install: f.install,
         }));
