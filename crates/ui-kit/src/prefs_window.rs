@@ -286,6 +286,10 @@ pub fn show<S: Host>(ctx: &egui::Context, host: &mut S, pages: &[Page<S>], optio
     let pending = apply_pending(host);
     let labels = &options.labels;
     let t = Tokens::get();
+    // On a phone-sized viewport the card is a modal: no drag-anywhere steal of taps, a scrim tap
+    // dismisses, and Escape / the system Back key still Cancel. Footer actions wrap so OK, Cancel
+    // and Apply stay at fingertip height on a narrow screen.
+    let compact = crate::compact_viewport(ctx);
     let window = crate::Window::new(options.id, labels.icon, labels.title)
         .cards(10.0 / 3.0)
         .page_rows(24.0)
@@ -299,6 +303,7 @@ pub fn show<S: Host>(ctx: &egui::Context, host: &mut S, pages: &[Page<S>], optio
         .fields()
         .actions(labels.ok, labels.cancel, Some(labels.apply))
         .apply_enabled(pending && host.window_ref().restore_error.is_none());
+    let window = if compact { window.as_modal().wrap_actions() } else { window };
     let window = if host.keys_captured() { window.keep_open_on_escape() } else { window };
     let body = |ui: &mut Ui, host: &mut S| page_body(ui, host, pages, options);
     let list: Vec<crate::WindowPage<'_, S>> = pages

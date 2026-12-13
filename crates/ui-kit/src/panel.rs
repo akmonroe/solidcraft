@@ -52,8 +52,12 @@ fn header_actions(
     rule: bool,
 ) {
     let t = Tokens::get();
-    let (rect, _) = ui.allocate_exact_size(vec2(dimension(ui.available_width()), header_height()), egui::Sense::hover());
-    // Shared card chrome: 12 pt left inset, 19 pt icon, 8 pt gap and 26 pt close target.
+    // On a phone or touch screen the close (and fold) hit target is at least 48 dp so a fingertip
+    // can dismiss the card; the painted glyph stays the token size inside that target.
+    let close_size = touch_target(ui.ctx());
+    let band_height = header_height().max(close_size + t.space_4);
+    let (rect, _) = ui.allocate_exact_size(vec2(dimension(ui.available_width()), band_height), egui::Sense::hover());
+    // Shared card chrome: 12 pt left inset, 19 pt icon, 8 pt gap and a close target.
     let icon_rect = egui::Rect::from_center_size(
         egui::pos2(rect.left() + t.space_12 + t.form_icon_size / 2.0, rect.center().y),
         vec2(t.form_icon_size, t.form_icon_size),
@@ -66,12 +70,12 @@ fn header_actions(
         crate::icons::paint_icon(ui.painter(), icon_rect, icon.0, 1.0);
     }
     let close_rect = egui::Rect::from_center_size(
-        egui::pos2((rect.right() - t.space_8 - t.form_close_size / 2.0).max(rect.left()), rect.center().y),
-        vec2(t.form_close_size, t.form_close_size),
+        egui::pos2((rect.right() - t.space_8 - close_size / 2.0).max(rect.left()), rect.center().y),
+        vec2(close_size, close_size),
     );
     if closeable {
         let close = icon_button_at(ui, close_rect, "close", "ui.close");
-        solidcraft_ui_registry::publish_handle("dialog:close", close.rect.center());
+        solidcraft_ui_registry::publish_target("dialog:close", close.rect);
         if close.clicked() {
             on_close();
         }
@@ -80,7 +84,7 @@ fn header_actions(
     // accessory starts left of the fold, so a page window can offer both (Preferences search).
     let mut right = if closeable { close_rect.left() } else { rect.right() - t.space_8 };
     if let Some(collapsed) = collapsed {
-        let fold = egui::Rect::from_min_size(egui::pos2(right - t.form_close_size - t.space_4, close_rect.top()), close_rect.size());
+        let fold = egui::Rect::from_min_size(egui::pos2(right - close_size - t.space_4, close_rect.top()), close_rect.size());
         let response =
             super::disclosure_button_at(ui, fold, !*collapsed, solidcraft_ui_text::tr_label(if *collapsed { "Expand" } else { "Collapse" }));
         solidcraft_ui_registry::publish_handle("dialog:collapse", response.rect.center());
@@ -94,7 +98,7 @@ fn header_actions(
         let width = if closeable { width.min((end - icon_rect.right() - t.space_24 * 4.0).max(0.0)) } else { width };
         let action_rect = egui::Rect::from_center_size(
             egui::pos2(end - width / 2.0, rect.center().y),
-            vec2(width, if closeable { t.form_close_size } else { t.control_height }),
+            vec2(width, if closeable { close_size } else { t.control_height }),
         );
         let builder = egui::UiBuilder::new().max_rect(action_rect);
         let builder = if closeable { builder.layout(egui::Layout::left_to_right(egui::Align::Center)) } else { builder };
@@ -1470,11 +1474,13 @@ impl<'a> Window<'a> {
             } else {
                 None
             };
-            let footer_height = stacked_height.unwrap_or(t.form_footer_height);
+            let touch = touch_target(ui.ctx());
+            let footer_height = stacked_height.unwrap_or(t.form_footer_height.max(touch + t.space_10 * 2.0));
+            let header_band = header_height().max(touch + t.space_4);
             egui::Frame::NONE.inner_margin(if self.body_padding { t.space_12 } else { 0.0 }).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = t.form_gap_y;
                 if self.body_padding {
-                    let height = (dimension(ui.ctx().content_rect().height()) - t.form_header_height - footer_height - t.space_24 * 2.0).max(0.0);
+                    let height = (dimension(ui.ctx().content_rect().height()) - header_band - footer_height - t.space_24 * 2.0).max(0.0);
                     // Offer the body all the room the screen leaves, not just the height the card
                     // had last frame: a card first laid out on a tiny page (a browser canvas not
                     // sized yet) would otherwise keep a body of no height, its buttons hidden (#9472).
@@ -1636,14 +1642,25 @@ impl<'a> Window<'a> {
                     result
                 });
             solidcraft_ui_registry::publish_rect("dialog:window", shown.response.rect);
-            return shown.inner;
+            // Backdrop tap and Escape (when this card allows it) dismiss like Cancel. Esc already
+            // consumed by keep_open_on_escape stays with the body; should_close then sees nothing.
+            let (closed, action) = shown.inner;
+            if self.escape_closes && shown.should_close() {
+                return (true, if action == super::Action::None { super::Action::Cancel } else { action });
+            }
+            return (closed, action);
         }
+        // A title-bar-less Window forces egui's drag-anywhere. On a touch screen that steals
+        // fingertip taps meant for the close and footer (they become window moves). Keep the card
+        // still so those controls take the press.
+        let touch = compact_viewport(ctx) || ctx.input(|i| i.has_touch_screen());
         let window = super::Container::new(ctx, super::Surface::Window)
             .window(self.title)
             .id(self.id)
             .title_bar(false)
             .collapsible(false)
             .resizable(false)
+            .movable(!touch)
             .min_width(inner_width)
             .max_width(inner_width)
             .default_width(inner_width)
@@ -1736,7 +1753,10 @@ fn page_list_sized<S>(
         + t.space_6
         + if sidebar_footer.is_some() { t.space_10 } else { t.space_6 }
         + sidebar_footer.map_or(0.0, |(height, _)| dimension(height));
-    let height = (dimension(ui.ctx().content_rect().height()) - t.form_header_height - t.form_footer_height - t.space_24 * 3.0)
+    let touch = touch_target(ui.ctx());
+    let header_chrome = header_height().max(touch + t.space_4);
+    let footer_chrome = t.form_footer_height.max(touch + t.space_10 * 2.0);
+    let height = (dimension(ui.ctx().content_rect().height()) - header_chrome - footer_chrome - t.space_24 * 3.0)
         .clamp(0.0, (t.control_height * rows + header_band).max(list_needs));
     let (body, _) = ui.allocate_exact_size(vec2(dimension(ui.available_width()), height), egui::Sense::hover());
     let width = if body.width() + 2.0 * super::NAV_BORDER < WINDOW_PAGES_NARROW_AT {
