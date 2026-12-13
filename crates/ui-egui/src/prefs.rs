@@ -3111,7 +3111,7 @@ impl prefs_window::Host for SolveApp {
         snapshot.matches(self) && !crate::plugins::resource_pending(self)
     }
     /// The panel layout goes back first, through the same transaction as its commands; only when
-    /// that succeeds do the other settings.
+    /// that succeeds do the other settings. The Preferences window still closes if this fails.
     fn restore(&mut self, snapshot: &Snapshot) -> Result<(), String> {
         crate::panel_runtime::restore_preferences(self, snapshot.panel_layout.clone()).map_err(solidcraft_engine::panels::commands::error_text)?;
         if let Some(deferred) = &snapshot.panel_layout_deferred {
@@ -3123,6 +3123,11 @@ impl prefs_window::Host for SolveApp {
             up_axis_changed(self);
         }
         Ok(())
+    }
+    fn restore_notice(&mut self, reason: String) {
+        log::warn!("preferences: could not restore the opening layout ({reason})");
+        let message = format!("{} ({reason})", tr!(self, "ui.panel_layout.restore_failed"));
+        self.set_status(message, true);
     }
     fn confirm(&mut self) -> Result<(), String> {
         crate::plugins::commit_resource_inputs(self).inspect_err(|error| self.set_status(error.clone(), true))
@@ -11990,30 +11995,28 @@ mod tests {
     }
 
     #[test]
-    fn failed_layout_cancel_keeps_the_baseline_until_the_host_can_restore_it() {
+    fn failed_layout_cancel_closes_without_trapping_the_window() {
         let mut h = crate::scenario::Harness::new();
         h.call("ui.panel_fixture", json!({"preset":"overflow","remember":true}));
         h.frames(2);
         control(&mut h.app, &json!({"open":"Layout"})).unwrap();
-        let baseline = held_panel_layout(&h.app);
         let original_host = h.app.panel_runtime.take();
         let mut smaller = crate::scenario::Harness::new();
         smaller.call("ui.panel_fixture", json!({"preset":"docks","remember":true}));
         smaller.frames(2);
         h.app.panel_runtime = smaller.app.panel_runtime.take();
         let current = crate::panel_runtime::preferences_value(&h.app);
-        for button in ["cancel", "apply", "ok"] {
-            control(&mut h.app, &json!({"button":button})).unwrap();
-            assert!(h.app.prefs_window.shell.open);
-            assert!(h.app.prefs_window.shell.restore_error().is_some());
-            assert_eq!(held_panel_layout(&h.app), baseline, "a refused restore cannot replace the baseline");
-            assert_eq!(crate::panel_runtime::preferences_value(&h.app), current, "failed admission changes no live state");
-        }
-        h.app.panel_runtime = original_host;
-        prefs_window::close(&mut *h.app, true);
-        assert!(!h.app.prefs_window.shell.open);
-        assert!(h.app.prefs_window.shell.snapshot().is_none());
+        control(&mut h.app, &json!({"button":"cancel"})).unwrap();
+        assert!(!h.app.prefs_window.shell.open, "Cancel closes even when layout restore fails");
         assert!(h.app.prefs_window.shell.restore_error().is_none());
+        assert!(h.app.prefs_window.shell.snapshot().is_none());
+        assert_eq!(crate::panel_runtime::preferences_value(&h.app), current, "failed admission changes no live state");
+        assert!(
+            h.app.status.as_ref().is_some_and(|(text, _, error)| *error && text.contains("restore")),
+            "restore failure is a non-blocking status note: {:?}",
+            h.app.status
+        );
+        h.app.panel_runtime = original_host;
     }
 
     #[test]
