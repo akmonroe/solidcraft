@@ -6,13 +6,10 @@
 use solidcraft_ui_egui::SolveApp;
 use solidcraft_ui_egui::agent_chat::backend::{HttpRequest, HttpStreamResponse, Secrets};
 
-pub use craft_android::agent_http::{FileSecrets as CraftFileSecrets, set_user_agent};
+use craft_android::agent_http::FileSecrets as CraftFileSecrets;
 
 /// Failed tool commands next to agent-keys.json (atomic JSON under app settings).
 pub use solidcraft_ui_egui::agent_chat::tool_fail_log::JsonFileStore as FileFailedTools;
-
-/// Context-window compaction used by the shared API client (prefs: Assistant agent settings).
-pub use solidcraft_ui_egui::agent_chat::compact;
 
 /// API keys for agents, stored via [`craft_android::agent_http::FileSecrets`].
 pub struct FileSecrets {
