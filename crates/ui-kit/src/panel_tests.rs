@@ -1372,6 +1372,37 @@ fn escape_closes_a_window_unless_it_keeps_the_card_open() {
 }
 
 #[test]
+fn a_compact_windows_close_control_is_a_fingertip_and_escape_still_cancels() {
+    let phone = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(360.0, 780.0));
+    let ctx = crate::test_support::context();
+    let mut closed = false;
+    let mut action = Action::None;
+    for frame in 0..4 {
+        let events = if frame == 3 { crate::test_support::key(egui::Key::Escape) } else { Vec::new() };
+        crate::test_support::raw_frame(
+            &ctx,
+            egui::RawInput { screen_rect: Some(phone), focused: true, events, ..Default::default() },
+            |ui| {
+                assert!(crate::compact_viewport(ui.ctx()), "360×780 is a phone");
+                assert!((crate::touch_target(ui.ctx()) - 48.0).abs() < 0.01);
+                let (close, next) = Window::new(egui::Id::unique("compact_close"), "settings", "Preferences")
+                    .as_modal()
+                    .actions("OK", "Cancel", Some("Apply"))
+                    .show(ui.ctx(), true, |ui| {
+                        text(ui, "A setting.", Text::Inline);
+                    });
+                closed = close;
+                action = next;
+                let close = registry::rect_of("dialog:close").expect("close");
+                assert!(close.width() >= 48.0 && close.height() >= 48.0, "{close:?}");
+            },
+        );
+    }
+    assert!(!closed || action == Action::Cancel, "Escape cancels the compact modal: closed={closed} action={action:?}");
+    assert_eq!(action, Action::Cancel);
+}
+
+#[test]
 fn window_pages_have_shared_metrics_callbacks_and_a_pinned_left_footer_action() {
     let previous = solidcraft_theme::is_dark();
     for dark in [false, true] {

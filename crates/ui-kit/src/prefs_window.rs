@@ -82,9 +82,11 @@ pub trait Host: Sized {
     fn take_snapshot(&self) -> Self::Snapshot;
     /// Whether the settings are as in `snapshot`: Apply has nothing to do.
     fn matches(&self, snapshot: &Self::Snapshot) -> bool;
-    /// Put the settings back (Cancel). An error keeps the window open with the snapshot, and the
-    /// next close tries again.
+    /// Put the settings back (Cancel / ×). The window always closes afterward; an error is
+    /// reported through [`Host::restore_notice`] instead of keeping the dialog open.
     fn restore(&mut self, snapshot: &Self::Snapshot) -> Result<(), String>;
+    /// A restore failed while closing: show a non-blocking note (status / log), never keep the window.
+    fn restore_notice(&mut self, _reason: String) {}
     /// Validate and commit draft fields for OK or Apply. Failure keeps the window editable.
     fn confirm(&mut self) -> Result<(), String> {
         Ok(())
@@ -227,20 +229,17 @@ pub fn press<S: Host>(host: &mut S, pages: &[Page<S>], button: Button) -> Result
     Ok(())
 }
 
-/// Close the window; `revert` puts back the snapshot (Cancel, Esc, ×). While a restore has failed,
-/// every close reverts.
+/// Close the window; `revert` puts back the snapshot (Cancel, Esc, ×). The window always closes:
+/// a restore failure is logged through [`Host::restore_notice`] and never traps the user in the dialog.
 pub fn close<S: Host>(host: &mut S, revert: bool) {
     let window = host.window();
     let revert = revert || window.restore_error.is_some();
+    let mut notice = None;
     if let Some(snapshot) = window.snapshot.take()
         && revert
         && let Err(reason) = host.restore(&snapshot)
     {
-        let window = host.window();
-        window.snapshot = Some(snapshot);
-        window.open = true;
-        window.restore_error = Some(reason);
-        return;
+        notice = Some(reason);
     }
     let window = host.window();
     window.restore_error = None;
@@ -248,6 +247,9 @@ pub fn close<S: Host>(host: &mut S, revert: bool) {
     window.open = false;
     window.clear_search();
     host.closed();
+    if let Some(reason) = notice {
+        host.restore_notice(reason);
+    }
 }
 
 /// Draw the window if it is open. `edited` runs after the pages drew and before the pressed
@@ -286,6 +288,10 @@ pub fn show<S: Host>(ctx: &egui::Context, host: &mut S, pages: &[Page<S>], optio
     let pending = apply_pending(host);
     let labels = &options.labels;
     let t = Tokens::get();
+    // On a phone-sized viewport the card is a modal: no drag-anywhere steal of taps, a scrim tap
+    // dismisses, and Escape / the system Back key still Cancel. Footer actions wrap so OK, Cancel
+    // and Apply stay at fingertip height on a narrow screen.
+    let compact = crate::compact_viewport(ctx);
     let window = crate::Window::new(options.id, labels.icon, labels.title)
         .cards(10.0 / 3.0)
         .page_rows(24.0)
@@ -299,6 +305,7 @@ pub fn show<S: Host>(ctx: &egui::Context, host: &mut S, pages: &[Page<S>], optio
         .fields()
         .actions(labels.ok, labels.cancel, Some(labels.apply))
         .apply_enabled(pending && host.window_ref().restore_error.is_none());
+    let window = if compact { window.as_modal().wrap_actions() } else { window };
     let window = if host.keys_captured() { window.keep_open_on_escape() } else { window };
     let body = |ui: &mut Ui, host: &mut S| page_body(ui, host, pages, options);
     let list: Vec<crate::WindowPage<'_, S>> = pages

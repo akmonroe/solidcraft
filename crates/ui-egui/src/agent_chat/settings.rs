@@ -34,6 +34,8 @@ pub struct AddState {
     pub request_timeout_s: u64,
     /// Design-changing steps allowed per user request before Continue.
     pub max_steps: u32,
+    /// API: model context window in tokens (0 → default).
+    pub context_window: u64,
     /// Optional reasoning effort sent as `reasoning_effort`; empty sends nothing.
     pub reasoning_effort: String,
     pub openai_responses: bool,
@@ -69,6 +71,7 @@ impl Default for AddState {
             key: String::new(),
             request_timeout_s: agents::DEFAULT_REQUEST_TIMEOUT_S,
             max_steps: agents::DEFAULT_MAX_STEPS,
+            context_window: agents::context_window(0),
             reasoning_effort: String::new(),
             openai_responses: false,
             error: None,
@@ -425,6 +428,7 @@ pub fn open_edit(app: &mut SolveApp, id: &str) -> bool {
         name: c.name.clone(),
         request_timeout_s: c.request_timeout_s.clamp(agents::MIN_REQUEST_TIMEOUT_S, agents::MAX_REQUEST_TIMEOUT_S),
         max_steps: agents::max_steps(c.max_steps),
+        context_window: agents::context_window(c.context_window),
         reasoning_effort: c.reasoning_effort.clone(),
         openai_responses: c.kind == Kind::Api && c.openai_responses,
         editing: Some(c.id.clone()),
@@ -578,6 +582,25 @@ fn max_steps_field(ui: &mut egui::Ui, steps: &mut u32, handle: &str) -> bool {
     solidcraft_ui_registry::publish_target(handle, r.rect);
     if r.changed() {
         *steps = agents::max_steps(*steps);
+        true
+    } else {
+        false
+    }
+}
+
+/// API context window in tokens (default 131072 for local flash-next).
+fn context_window_field(ui: &mut egui::Ui, window: &mut u64, handle: &str) -> bool {
+    use crate::agent_chat::compact::{MAX_CONTEXT_WINDOW, MIN_CONTEXT_WINDOW};
+    let r = ui_kit::number_field(ui, window, MIN_CONTEXT_WINDOW..=MAX_CONTEXT_WINDOW, 1024.0, "")
+        .backing_on_hover_text(tr!("ui.ai_context_window_hint"));
+    r.widget_info(|| {
+        let mut info = egui::WidgetInfo::drag_value(ui.is_enabled(), *window as f64);
+        info.label = Some(tr!("ui.ai_context_window").to_owned());
+        info
+    });
+    solidcraft_ui_registry::publish_target(handle, r.rect);
+    if r.changed() {
+        *window = agents::context_window(*window);
         true
     } else {
         false
@@ -1366,6 +1389,12 @@ fn agents_section(app: &mut SolveApp, ui: &mut egui::Ui) {
                                                 retimed = Some((entry.id.clone(), secs));
                                             }
                                         });
+                                        ui_kit::row(ui, tr!("ui.ai_context_window"), |ui| {
+                                            let mut window = agents::context_window(c.context_window);
+                                            if context_window_field(ui, &mut window, &format!("prefs:ai_context_window:{}", entry.id)) {
+                                                c.context_window = window;
+                                            }
+                                        });
                                     }
                                     ui_kit::row(ui, tr!("ui.ai_max_steps"), |ui| {
                                         let mut steps = agents::max_steps(c.max_steps);
@@ -1894,6 +1923,9 @@ pub fn dialog(app: &mut SolveApp, ctx: &egui::Context) {
                     ui_kit::row(ui, tr!("ui.ai_request_timeout"), |ui| {
                         timeout_field(ui, &mut s.request_timeout_s, "ai_add:request_timeout");
                     });
+                    ui_kit::row(ui, tr!("ui.ai_context_window"), |ui| {
+                        context_window_field(ui, &mut s.context_window, "ai_add:context_window");
+                    });
                     ui_kit::row(ui, tr!("ui.ai_max_steps"), |ui| {
                         max_steps_field(ui, &mut s.max_steps, "ai_add:max_steps");
                     });
@@ -1972,6 +2004,7 @@ pub fn dialog(app: &mut SolveApp, ctx: &egui::Context) {
                 reasoning_effort: agents::reasoning_effort(&s.reasoning_effort),
                 openai_responses: s.protocol == Protocol::OpenAi && s.openai_responses && !agents::is_opencode_go(&s.base_url),
                 max_steps: agents::max_steps(s.max_steps),
+                context_window: agents::context_window(s.context_window),
                 problem: None,
                 install: "",
             };
@@ -2044,6 +2077,7 @@ fn add_agent(app: &mut SolveApp) -> Result<(), String> {
             c.model = s.model.trim().to_string();
             c.request_timeout_s = s.request_timeout_s.clamp(agents::MIN_REQUEST_TIMEOUT_S, agents::MAX_REQUEST_TIMEOUT_S);
             c.max_steps = agents::max_steps(s.max_steps);
+            c.context_window = agents::context_window(s.context_window);
             c.reasoning_effort = agents::reasoning_effort(&s.reasoning_effort);
             c.openai_responses = c.kind == Kind::Api && s.openai_responses && !agents::is_opencode_go(&c.base_url);
             if c.model.is_empty() {
@@ -3431,6 +3465,7 @@ mod card_tests {
             reasoning_effort: String::new(),
             openai_responses: false,
             max_steps: agents::DEFAULT_MAX_STEPS,
+            context_window: agents::context_window(0),
             problem: None,
             install: "",
         };

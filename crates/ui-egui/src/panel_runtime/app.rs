@@ -1188,6 +1188,12 @@ struct CommandActionSink<'a> {
     committed: &'a mut Option<LayoutReply>,
 }
 
+/// Phone / compact never prepares the workspace host (no docked panels). Preference
+/// Cancel still needs a structural Replace; treat "not prepared" as catalogue-only.
+fn host_environment_unprepared(reason: &PanelError) -> bool {
+    reason.rule == Rule::Availability && reason.detail == "panel host environment is not prepared"
+}
+
 /// The app has a real captured placement environment. Structural commands may
 /// not bypass its allocator merely because they arrived over a control channel.
 pub(super) struct AdmittedActionSink<'a, 'runtime, 'services> {
@@ -1203,8 +1209,21 @@ impl AdmittedActionSink<'_, '_, '_> {
                 None => self.live.project(action),
             };
         }
-        let host = self.host.as_ref().ok_or_else(|| error(Rule::Availability, "panel host environment is unavailable"))?;
-        let reference = host.command_reference(self.live.runtime)?;
+        // Phone / compact shows no docked panels: the host environment is never prepared.
+        // Preference Cancel still needs to replace the catalogue without host admission.
+        let reference = match self.host.as_ref() {
+            Some(host) => match host.command_reference(self.live.runtime) {
+                Ok(reference) => reference,
+                Err(reason) if host_environment_unprepared(&reason) => {
+                    return match context {
+                        Some(context) => self.live.project_in_context(action, context),
+                        None => self.live.project(action),
+                    };
+                }
+                Err(reason) => return Err(reason),
+            },
+            None => return Err(error(Rule::Availability, "panel host environment is unavailable")),
+        };
         let mut cached = self.proposal.try_borrow_mut().map_err(|_| error(Rule::Lifecycle, "panel proposal already borrowed"))?;
         if let Some(proposal) = cached.as_ref().filter(|proposal| proposal.action() == &action) {
             let freshness = (|| {
@@ -1235,6 +1254,13 @@ impl AdmittedActionSink<'_, '_, '_> {
             return Ok(self.inspect());
         }
         if standalone_header_action(&action) {
+            return match context {
+                Some(context) => self.live.dispatch_in_context(action, context),
+                None => self.live.dispatch(action),
+            };
+        }
+        if self.host.as_ref().is_some_and(|host| host.command_reference(self.live.runtime).is_err_and(|reason| host_environment_unprepared(&reason)))
+        {
             return match context {
                 Some(context) => self.live.dispatch_in_context(action, context),
                 None => self.live.dispatch(action),

@@ -358,15 +358,17 @@ pub(super) fn stacked_footer_height(ui: &Ui, ok: &str, cancel: &str, apply: Opti
     if normal_width <= width {
         return None;
     }
+    let button_height = super::touch_target(ui.ctx()).max(t.form_button_height);
     let buttons = footer_labels(ok, cancel, apply)
         .map(|(label, action)| {
             let (padding, _) = action_button_space(action == Action::Ok, &t);
             let wrap_at = width - padding.min(width / 8.0).floor() * 2.0;
             let size = ui.painter().layout(solidcraft_ui_text::tr_label(label).to_owned(), font(action), t.form_ink, wrap_at).size();
-            size.y.ceil().max(t.form_button_height).max(ui.spacing().interact_size.y)
+            size.y.ceil().max(button_height).max(ui.spacing().interact_size.y)
         })
         .sum::<f32>();
-    Some(t.form_footer_height - t.form_button_height + buttons + gaps)
+    let footer_base = t.form_footer_height.max(button_height + t.space_10 * 2.0);
+    Some(footer_base - button_height + buttons + gaps)
 }
 
 /// Pinned actions with custom content at the left. The left slot is clipped to the space
@@ -396,7 +398,10 @@ pub(super) fn draw_footer(
     let ok_enabled = ok_enabled && !ok_label.is_empty();
     // The footer is a full-width band (the card has no margin of its own): its own fill, a rule
     // on top, and the buttons right-aligned with 10 pt above/below and 12 pt at the sides.
-    let height = stacked_height.unwrap_or(t.form_footer_height) + if confirm { t.space_4 } else { 0.0 };
+    // On a phone/touch viewport the band grows with the 48 dp action buttons.
+    let touch = super::touch_target(ui.ctx());
+    let footer_base = t.form_footer_height.max(touch + t.space_10 * 2.0);
+    let height = stacked_height.unwrap_or(footer_base) + if confirm { t.space_4 } else { 0.0 };
     let (band, _) = ui.allocate_exact_size(vec2(dimension(ui.available_width()), height), egui::Sense::hover());
     let corners = corners.unwrap_or(egui::CornerRadius::same(t.radius_xl));
     ui.painter().rect_filled(
@@ -522,6 +527,7 @@ fn action_button(ui: &mut Ui, label: &str, kind: Action, look: &ActionLook, padd
     let marked = look.selected == Some(kind);
     let primary = look.primary(kind);
     let live = look.live(kind);
+    let height = super::touch_target(ui.ctx()).max(t.form_button_height);
     ui.spacing_mut().button_padding = vec2(padding, 0.0);
     let text = RichText::new(solidcraft_ui_text::tr_label(label)).size(t.font_label);
     let tone = if primary && ok_enabled {
@@ -534,7 +540,7 @@ fn action_button(ui: &mut Ui, label: &str, kind: Action, look: &ActionLook, padd
     // Style after add_enabled sets the state, preserving the native button's ID and layout.
     let response = ui.add_enabled(live, |ui: &mut Ui| {
         let text = if primary && ok_enabled { text.bold_face() } else { text };
-        let mut button = form_action_widget(ui, text, tone, marked && !primary, vec2(min_width, t.form_button_height));
+        let mut button = form_action_widget(ui, text, tone, marked && !primary, vec2(min_width, height));
         if wrap {
             button = button.wrap_mode(egui::TextWrapMode::Wrap);
         }

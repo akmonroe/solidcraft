@@ -20,6 +20,8 @@ struct Fake {
     /// Applies that fail before one succeeds.
     failing_applies: usize,
     failing_confirmations: usize,
+    /// Reasons passed to [`Host::restore_notice`] after a close that could not restore.
+    restore_notices: Vec<String>,
 }
 
 impl Host for Fake {
@@ -43,6 +45,9 @@ impl Host for Fake {
         }
         self.values = snapshot.clone();
         Ok(())
+    }
+    fn restore_notice(&mut self, reason: String) {
+        self.restore_notices.push(reason);
     }
     fn confirm(&mut self) -> Result<(), String> {
         if self.failing_confirmations > 0 {
@@ -258,19 +263,16 @@ fn the_title_bar_fold_collapses_the_window_to_its_bar_and_keeps_its_state() {
 }
 
 #[test]
-fn a_failed_restore_keeps_the_window_and_the_snapshot_until_one_succeeds() {
+fn a_failed_restore_still_closes_and_notifies() {
     let (ctx, mut fake) = opened();
     fake.values.shadow = true;
     fake.failing_restores = 1;
     frame(&ctx, &mut fake, Vec::new());
     assert_eq!(click(&ctx, &mut fake, "test:cancel"), Some(Button::Cancel));
-    assert!(fake.window.open && fake.window.snapshot().is_some() && fake.closed == 0);
-    assert_eq!(fake.window.restore_error(), Some("not now"));
-    press(&mut fake, PAGES, Button::Apply).unwrap();
-    assert!(apply_pending(&fake), "Apply waits for the restore");
-    press(&mut fake, PAGES, Button::Ok).unwrap();
-    assert_eq!(fake.values, Values::default(), "after a failed restore, OK reverts too");
-    assert!(!fake.window.open && fake.window.restore_error().is_none() && fake.closed == 1);
+    assert!(!fake.window.open && fake.window.snapshot().is_none() && fake.closed == 1);
+    assert!(fake.window.restore_error().is_none());
+    assert_eq!(fake.restore_notices, ["not now"]);
+    assert!(fake.values.shadow, "a failed restore leaves the live values alone");
     frame(&ctx, &mut fake, Vec::new());
     assert!(fake.drawn.is_empty() && registry::rect_of("prefs:window").is_none(), "a closed window draws nothing");
 }

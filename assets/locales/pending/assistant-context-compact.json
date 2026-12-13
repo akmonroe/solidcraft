@@ -1,0 +1,7 @@
+{
+  "en": {
+    "ui.agent_chat_compacted": "Compacted conversation",
+    "ui.ai_context_window": "Context window",
+    "ui.ai_context_window_hint": "Tokens the model can hold at once. The chat keeps requests under this limit by trimming older tool results first. Default 131072 matches local flash-next."
+  }
+}

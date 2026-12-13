@@ -1,0 +1,14 @@
+=== /dev/kvm ===
+ls: cannot access '/dev/kvm': No such file or directory
+=== cpu flags vmx/svm ===
+=== cmdline virt bits ===
+nomodule
+kvm.enable_virt_at_load=0
+clocksource=kvm-clock
+clearcpuid=vmx,svm
+=== dmesg kvm ===
+[    0.000000] Command line: console=ttyS0 root=/dev/vda random.trust_cpu=on ip=172.30.0.2::172.30.0.1:255.255.255.0::eth0:off rw loglevel=7 earlyprintk=ttyS0 print-fatal-signals=1 systemd.unified_cgroup_hierarchy=1 systemd.setenv=SWAP_SIZE_MB=0 reboot=k panic=1 nomodule kvm.enable_virt_at_load=0 anyrun.guest_control_ports=lockdown i8042.noaux=1 i8042.nomux=1 i8042.dumbkbd=1 clocksource=kvm-clock tsc=unstable nosoftlockup clearcpuid=vmx,svm root=/dev/vda rw
+[    0.000000] Clearing CPUID bits: vmx svm
+[    0.059145] Kernel command line: console=ttyS0 root=/dev/vda random.trust_cpu=on ip=172.30.0.2::172.30.0.1:255.255.255.0::eth0:off rw loglevel=7 earlyprintk=ttyS0 print-fatal-signals=1 systemd.unified_cgroup_hierarchy=1 systemd.setenv=SWAP_SIZE_MB=0 reboot=k panic=1 nomodule kvm.enable_virt_at_load=0 anyrun.guest_control_ports=lockdown i8042.noaux=1 i8042.nomux=1 i8042.dumbkbd=1 clocksource=kvm-clock tsc=unstable nosoftlockup clearcpuid=vmx,svm root=/dev/vda rw
+[    0.380399] kvm_intel: VMX not supported by CPU 3
+[    0.380727] kvm_amd: CPU 3 isn't AMD or Hygon

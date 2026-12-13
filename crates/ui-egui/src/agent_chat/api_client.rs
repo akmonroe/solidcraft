@@ -947,6 +947,8 @@ pub struct ApiConfig {
     pub fallback_enabled: bool,
     /// After a successful geometry-changing in-process tool, capture the view for the model.
     pub auto_attach_view: bool,
+    /// Model context window in tokens (used to compact history before a request overflows).
+    pub context_window: u64,
 }
 
 impl ApiConfig {
@@ -967,6 +969,7 @@ impl ApiConfig {
             openai_responses: false,
             fallback_enabled: true,
             auto_attach_view: false,
+            context_window: super::compact::DEFAULT_CONTEXT_WINDOW,
         }
     }
 }
@@ -1036,6 +1039,7 @@ impl ApiBackend {
                 no_stream_options: Default::default(),
                 no_cache_control: Default::default(),
                 service_tier: ServiceTier::Default,
+                last_prompt_tokens: None,
             };
             w.run(cmd_rx);
         });
@@ -1063,6 +1067,7 @@ impl ApiBackend {
                     no_stream_options: Default::default(),
                     no_cache_control: Default::default(),
                     service_tier: ServiceTier::Default,
+                    last_prompt_tokens: None,
                 };
                 w.run_async(cmd_rx).await;
             });
@@ -1193,12 +1198,52 @@ struct Worker {
     /// Set once an endpoint refused `cache_control`: later requests omit it.
     no_cache_control: std::cell::Cell<bool>,
     service_tier: ServiceTier,
+    /// Last successful response's `prompt_tokens`, when the server reported usage.
+    last_prompt_tokens: Option<u64>,
 }
 
 impl Worker {
     fn emit(&self, e: Event) {
         let _ = self.events.send(e);
         (self.wake)();
+    }
+
+    fn prompt_budget(&self) -> u64 {
+        let window = super::compact::context_window(self.cfg.context_window);
+        super::compact::token_budget(window, super::compact::MAX_OUTPUT_TOKENS)
+    }
+
+    /// Shrink history so the next request stays under the context budget. `force` is for a
+    /// server `context_length_exceeded` retry: always drop or fold older turns once.
+    fn compact_before_request(&mut self, aggressive: bool, force: bool) -> bool {
+        let budget = self.prompt_budget();
+        let outcome = super::compact::compact_to_budget(
+            &self.note,
+            &mut self.history,
+            budget,
+            self.last_prompt_tokens,
+            aggressive,
+            force,
+        );
+        if outcome.changed {
+            self.last_prompt_tokens = None;
+            if self.cfg.protocol == Protocol::Anthropic {
+                drop_thinking(&mut self.history);
+            }
+        }
+        outcome.changed
+    }
+
+    fn remember_usage(&mut self, usage: Option<Usage>) {
+        if let Some(usage) = usage {
+            if let Some(tokens) = usage.input_tokens {
+                self.last_prompt_tokens = Some(tokens);
+            }
+            if let Some(window) = usage.context_window.filter(|w| *w > 0) {
+                self.cfg.context_window = super::compact::context_window(window);
+            }
+            self.emit(Event::Usage(usage));
+        }
     }
 
     fn run(&mut self, cmds: Receiver<Cmd>) {
@@ -1260,6 +1305,7 @@ impl Worker {
                 Cmd::SetInstructions(text) => self.note = super::acp::system_note(&text),
                 Cmd::NewChat => {
                     self.history.clear();
+                    self.last_prompt_tokens = None;
                     // A new conversation gets a fresh Go session ID for routing and caching.
                     self.session_id = new_session_id();
                     self.gemini_sigs.borrow_mut().clear();
@@ -1315,6 +1361,7 @@ impl Worker {
                 Ok(Cmd::SetInstructions(text)) => self.note = super::acp::system_note(&text),
                 Ok(Cmd::NewChat) => {
                     self.history.clear();
+                    self.last_prompt_tokens = None;
                     self.session_id = new_session_id();
                     self.gemini_sigs.borrow_mut().clear();
                     self.cancel.store(false, Ordering::Relaxed);
@@ -1340,6 +1387,9 @@ impl Worker {
         if (dropped || trimmed) && self.cfg.protocol == Protocol::Anthropic {
             drop_thinking(&mut self.history);
         }
+        if self.compact_before_request(false, false) {
+            self.emit(Event::Text { thought: true, text: tr!("ui.agent_chat_compacted").to_owned() });
+        }
         let media = media_bytes(&self.history);
         if media > MAX_REQUEST_MEDIA {
             self.history.pop();
@@ -1351,6 +1401,7 @@ impl Worker {
         }
         let carries_media = self.history.last().is_some_and(|m| media_bytes(std::slice::from_ref(m)) > 0);
         let mut first = true;
+        let mut context_retried = false;
         loop {
             let sound = self.history.len();
             if self.cancel.load(Ordering::Relaxed) {
@@ -1370,16 +1421,13 @@ impl Worker {
                     return;
                 }
                 Err(e) if context_full(&e) => {
-                    let removed = drop_oldest_turn(&mut self.history);
-                    if removed == 0 {
+                    if context_retried || !self.compact_before_request(true, true) {
                         self.emit(Event::Error(format!("{e}\n{}", tr!("ui.agent_chat_context_full_new_chat"))));
                         self.emit(Event::TurnEnded { reason: "error".into() });
                         return;
                     }
-                    if self.cfg.protocol == Protocol::Anthropic {
-                        drop_finished_thinking(&mut self.history);
-                    }
-                    self.emit(Event::Text { thought: true, text: tr!("ui.agent_chat_context_trimmed").to_owned() });
+                    context_retried = true;
+                    self.emit(Event::Text { thought: true, text: tr!("ui.agent_chat_compacted").to_owned() });
                     continue;
                 }
                 Err(e) if first && carries_media => {
@@ -1400,9 +1448,7 @@ impl Worker {
                     self.emit(Event::Text { thought, text });
                 }
             }
-            if let Some(usage) = reply.usage {
-                self.emit(Event::Usage(usage));
-            }
+            self.remember_usage(reply.usage);
             self.history.push(reply.assistant);
             if reply.calls.is_empty() {
                 self.emit(Event::TurnEnded { reason: reply.stop.into() });
@@ -1975,6 +2021,9 @@ impl Worker {
         if (dropped || trimmed) && self.cfg.protocol == Protocol::Anthropic {
             drop_thinking(&mut self.history);
         }
+        if self.compact_before_request(false, false) {
+            self.emit(Event::Text { thought: true, text: tr!("ui.agent_chat_compacted").to_owned() });
+        }
         // What is left over the limit is this message's own: it isn't sent, and nothing of it is
         // dropped without the user knowing.
         let media = media_bytes(&self.history);
@@ -1988,6 +2037,7 @@ impl Worker {
         }
         let carries_media = self.history.last().is_some_and(|m| media_bytes(std::slice::from_ref(m)) > 0);
         let mut first = true;
+        let mut context_retried = false;
         // No cap on requests: Stop sets `cancel`, checked at the top of every round.
         loop {
             // The history as of here is complete (every tool call answered): a cancelled request
@@ -2009,19 +2059,15 @@ impl Worker {
                     self.emit(Event::TurnEnded { reason: "cancelled".into() });
                     return;
                 }
-                // The conversation no longer fits the model's context window (#21294): the oldest
-                // turn goes and the request is asked again, until only this message is left.
+                // Context overflow (#21294 / flash-next): compact aggressively and retry once.
                 Err(e) if context_full(&e) => {
-                    let removed = drop_oldest_turn(&mut self.history);
-                    if removed == 0 {
+                    if context_retried || !self.compact_before_request(true, true) {
                         self.emit(Event::Error(format!("{e}\n{}", tr!("ui.agent_chat_context_full_new_chat"))));
                         self.emit(Event::TurnEnded { reason: "error".into() });
                         return;
                     }
-                    if self.cfg.protocol == Protocol::Anthropic {
-                        drop_finished_thinking(&mut self.history);
-                    }
-                    self.emit(Event::Text { thought: true, text: tr!("ui.agent_chat_context_trimmed").to_owned() });
+                    context_retried = true;
+                    self.emit(Event::Text { thought: true, text: tr!("ui.agent_chat_compacted").to_owned() });
                     continue;
                 }
                 // Refused before any reply: a message with pictures or PDFs is taken back out, so
@@ -2045,9 +2091,7 @@ impl Worker {
                     self.emit(Event::Text { thought, text });
                 }
             }
-            if let Some(usage) = reply.usage {
-                self.emit(Event::Usage(usage));
-            }
+            self.remember_usage(reply.usage);
             self.history.push(reply.assistant);
             if reply.calls.is_empty() {
                 self.emit(Event::TurnEnded { reason: reply.stop.into() });
@@ -2700,6 +2744,12 @@ pub fn request_error(error: String, elapsed: Duration, limit_s: u64) -> String {
 pub fn http_error(status: u16, body: &Value) -> String {
     let detail =
         body.pointer("/error/message").or_else(|| body.get("error")).and_then(Value::as_str).unwrap_or("").chars().take(300).collect::<String>();
+    let code = body
+        .pointer("/error/code")
+        .or_else(|| body.pointer("/error/error_code"))
+        .or_else(|| body.get("error_code"))
+        .and_then(|v| v.as_str().map(str::to_string).or_else(|| v.as_i64().map(|n| n.to_string())))
+        .unwrap_or_default();
     let what = match status {
         401 | 403 => tr!("ui.ai_http_key"),
         404 => tr!("ui.ai_http_not_found"),
@@ -2708,12 +2758,13 @@ pub fn http_error(status: u16, body: &Value) -> String {
         _ => "",
     };
     let queue = if matches!(status, 429 | 503) { " (the server may only serve two requests at once; try again when a slot is free)" } else { "" };
-    format!(
-        "HTTP {status}{}{}{}",
-        if what.is_empty() { String::new() } else { format!(": {what}") },
-        queue,
-        if detail.is_empty() { String::new() } else { format!(" ({detail})") }
-    )
+    let detail = match (detail.is_empty(), code.is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => format!(" ({detail})"),
+        (true, false) => format!(" ({code})"),
+        (false, false) => format!(" ({detail}; error_code={code})"),
+    };
+    format!("HTTP {status}{}{}{detail}", if what.is_empty() { String::new() } else { format!(": {what}") }, queue)
 }
 
 fn chat_endpoint_url(base_url: &str, protocol: Protocol, responses: bool) -> String {
@@ -2977,6 +3028,7 @@ fn context_full(error: &str) -> bool {
             "context length",
             "context limit",
             "context_length",
+            "context_length_exceeded",
             "maximum context",
             "prompt is too long",
             "too many tokens",
@@ -2986,14 +3038,6 @@ fn context_full(error: &str) -> bool {
         ]
         .iter()
         .any(|p| e.contains(p))
-}
-
-/// Removes the oldest turn (its message, replies and tool results) when a later turn is left, so
-/// the history still starts at a user message. Returns how many messages went (0: one turn only).
-fn drop_oldest_turn(history: &mut Vec<Value>) -> usize {
-    let Some(next) = history.iter().enumerate().skip(1).find(|(_, m)| starts_a_turn(m)).map(|(i, _)| i) else { return 0 };
-    history.drain(..next);
-    next
 }
 
 /// One tool call the endpoint asked for.
@@ -4507,6 +4551,7 @@ mod tests {
             request_timeout_s: 300,
             reasoning_effort: String::new(),
             openai_responses: false,
+        context_window: super::super::compact::DEFAULT_CONTEXT_WINDOW
         };
         let ctx = StartContext { cwd: std::env::temp_dir(), bridge: None, tools: None, wake: Box::new(|| {}) };
         let mut b = ApiBackend::start(cfg, ctx).unwrap();
@@ -4564,6 +4609,7 @@ mod tests {
             request_timeout_s: 300,
             reasoning_effort: String::new(),
             openai_responses: false,
+        context_window: super::super::compact::DEFAULT_CONTEXT_WINDOW
         };
         let ctx = StartContext { cwd: std::env::temp_dir(), bridge: None, tools: None, wake: Box::new(|| {}) };
         let mut b = ApiBackend::start(cfg, ctx).unwrap();
@@ -4596,11 +4642,11 @@ mod tests {
         b.shutdown(true);
     }
 
-    /// A conversation past the model's context window (#21294): the endpoint's refusal drops the
-    /// oldest turn and asks again, so the conversation goes on; a message too long on its own
+    /// A conversation past the model's context window (#21294): the endpoint's refusal compacts
+    /// aggressively and retries once, so the conversation goes on; a message too long on its own
     /// says to start a new chat instead of failing the same way on every later message.
     #[test]
-    fn a_conversation_past_the_context_window_drops_its_oldest_turn() {
+    fn a_conversation_past_the_context_window_compacts_and_retries_once() {
         let seen = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
         let log = seen.clone();
         let http: HttpFn = Arc::new(move |r: &HttpRequest| {
@@ -4632,6 +4678,7 @@ mod tests {
             request_timeout_s: 300,
             reasoning_effort: String::new(),
             openai_responses: false,
+        context_window: super::super::compact::DEFAULT_CONTEXT_WINDOW
         };
         let ctx = StartContext { cwd: std::env::temp_dir(), bridge: None, tools: None, wake: Box::new(|| {}) };
         let mut b = ApiBackend::start(cfg, ctx).unwrap();
@@ -4643,7 +4690,7 @@ mod tests {
         b.prompt(&[PromptPart::Text("three".into())]);
         let events = wait_for_turn(&mut b);
         assert!(!events.iter().any(|e| matches!(e, Event::Error(_))), "{events:?}");
-        let note = tr!("ui.agent_chat_context_trimmed");
+        let note = tr!("ui.agent_chat_compacted");
         assert!(events.iter().any(|e| matches!(e, Event::Text { thought: true, text } if text == note)), "{events:?}");
         assert!(matches!(events.last(), Some(Event::TurnEnded { reason }) if reason.is_empty()), "{events:?}");
         let asked: Vec<String> = seen.lock().unwrap().last().unwrap()["messages"]
@@ -4653,9 +4700,9 @@ mod tests {
             .filter(|m| m["role"] == "user")
             .map(|m| m["content"].to_string())
             .collect();
-        assert_eq!(asked.len(), 2, "{asked:?}");
-        assert!(asked[0].contains("two") && asked[1].contains("three"), "the oldest turn went: {asked:?}");
-        // Too long on its own: nothing older goes on dropping, and the message says what to do.
+        assert!(asked.len() <= 2, "older turns compacted: {asked:?}");
+        assert!(asked.iter().any(|m| m.contains("three")), "latest user message stays: {asked:?}");
+        // Too long on its own: one aggressive retry still fails, and the message says what to do.
         b.prompt(&[PromptPart::Text("huge".into())]);
         let events = wait_for_turn(&mut b);
         let hint = tr!("ui.agent_chat_context_full_new_chat");
@@ -4666,6 +4713,7 @@ mod tests {
         assert!(context_full("HTTP 400 (max_tokens must be at least 1)"));
         assert!(context_full("HTTP 400 (max_tokens must be at least 1, got -42)"));
         assert!(context_full("HTTP 400 (max_completion_tokens must be at least 1)"));
+        assert!(context_full("HTTP 400 (prompt exceeds context; error_code=context_length_exceeded)"));
         assert!(!context_full("HTTP 500 (max_tokens must be at least 1)"));
         assert!(!context_full("HTTP 400 (max_tokens must be an integer)"));
         // A retry in the middle of a turn keeps that turn's reasoning: only finished turns lose it.
@@ -4712,6 +4760,7 @@ mod tests {
             request_timeout_s: 300,
             reasoning_effort: String::new(),
             openai_responses: false,
+        context_window: super::super::compact::DEFAULT_CONTEXT_WINDOW
         };
         let ctx = StartContext { cwd: std::env::temp_dir(), bridge: None, tools: None, wake: Box::new(|| {}) };
         let mut b = ApiBackend::start(cfg, ctx).unwrap();
@@ -4769,6 +4818,7 @@ mod tests {
             request_timeout_s: 300,
             reasoning_effort: String::new(),
             openai_responses: false,
+        context_window: super::super::compact::DEFAULT_CONTEXT_WINDOW
         };
         let ctx = StartContext { cwd: std::env::temp_dir(), bridge: None, tools: None, wake: Box::new(|| {}) };
         let mut b = ApiBackend::start(cfg, ctx).unwrap();
@@ -4826,6 +4876,7 @@ mod tests {
                 request_timeout_s: 300,
                 reasoning_effort: String::new(),
                 openai_responses,
+            context_window: super::super::compact::DEFAULT_CONTEXT_WINDOW
             };
             let ctx = StartContext { cwd: std::env::temp_dir(), bridge: None, tools: None, wake: Box::new(|| {}) };
             let mut backend = ApiBackend::start(cfg, ctx).unwrap();
@@ -5014,6 +5065,7 @@ mod tests {
             request_timeout_s: 300,
             reasoning_effort: String::new(),
             openai_responses: false,
+        context_window: super::super::compact::DEFAULT_CONTEXT_WINDOW
         };
         let mut b = ApiBackend::start(cfg, go_ctx()).unwrap();
         b.prompt(&[PromptPart::Text("hi".into())]);
@@ -5339,6 +5391,7 @@ mod tests {
             request_timeout_s: 300,
             reasoning_effort: String::new(),
             openai_responses: false,
+        context_window: super::super::compact::DEFAULT_CONTEXT_WINDOW
         };
         let mut b = ApiBackend::start(cfg, go_ctx()).unwrap();
         b.prompt(&[PromptPart::Text("hi".into())]);
@@ -5398,6 +5451,7 @@ mod tests {
             request_timeout_s: 300,
             reasoning_effort: String::new(),
             openai_responses: false,
+        context_window: super::super::compact::DEFAULT_CONTEXT_WINDOW
         };
         let ctx = StartContext { cwd: std::env::temp_dir(), bridge: None, tools: None, wake: Box::new(|| {}) };
         let mut b = ApiBackend::start(cfg, ctx).unwrap();
@@ -5547,6 +5601,7 @@ mod tests {
             request_timeout_s: 300,
             reasoning_effort: String::new(),
             openai_responses: false,
+        context_window: super::super::compact::DEFAULT_CONTEXT_WINDOW
         };
         let ctx = StartContext { cwd: std::env::temp_dir(), bridge: None, tools: None, wake: Box::new(|| {}) };
         let mut b = ApiBackend::start(cfg, ctx).unwrap();
@@ -5634,6 +5689,7 @@ mod tests {
             request_timeout_s: 300,
             reasoning_effort: effort.to_string(),
             openai_responses: false,
+        context_window: super::super::compact::DEFAULT_CONTEXT_WINDOW
         };
         let (events, _rx) = channel();
         let w = Worker {
@@ -5656,6 +5712,7 @@ mod tests {
             no_stream_options: Default::default(),
             no_cache_control: Default::default(),
             service_tier: ServiceTier::Default,
+            last_prompt_tokens: None,
         };
         (w, seen)
     }
@@ -5954,6 +6011,7 @@ mod tests {
             request_timeout_s: 300,
             reasoning_effort: String::new(),
             openai_responses: false,
+        context_window: super::super::compact::DEFAULT_CONTEXT_WINDOW
         };
         let ctx = StartContext { cwd: std::env::temp_dir(), bridge: None, tools: None, wake: Box::new(|| {}) };
         let mut b = ApiBackend::start(cfg, ctx).unwrap();
@@ -6010,6 +6068,7 @@ mod tests {
             request_timeout_s: 300,
             reasoning_effort: String::new(),
             openai_responses: false,
+        context_window: super::super::compact::DEFAULT_CONTEXT_WINDOW
         };
         let ctx = StartContext { cwd: std::env::temp_dir(), bridge: None, tools: None, wake: Box::new(|| {}) };
         let mut b = ApiBackend::start(cfg, ctx).unwrap();
@@ -6067,6 +6126,7 @@ mod tests {
             request_timeout_s: 300,
             reasoning_effort: String::new(),
             openai_responses: false,
+        context_window: super::super::compact::DEFAULT_CONTEXT_WINDOW
         };
         let ctx = StartContext { cwd: std::env::temp_dir(), bridge: None, tools: None, wake: Box::new(|| {}) };
         let mut b = ApiBackend::start(cfg, ctx).unwrap();
@@ -6136,6 +6196,7 @@ mod tests {
             request_timeout_s: 300,
             reasoning_effort: String::new(),
             openai_responses: false,
+        context_window: super::super::compact::DEFAULT_CONTEXT_WINDOW
         };
         let ctx = StartContext { cwd: std::env::temp_dir(), bridge: None, tools: None, wake: Box::new(|| {}) };
         (ApiBackend::start(cfg, ctx).unwrap(), seen)
@@ -6411,6 +6472,7 @@ mod tests {
             request_timeout_s: 300,
             reasoning_effort: String::new(),
             openai_responses: false,
+        context_window: super::super::compact::DEFAULT_CONTEXT_WINDOW
         };
         let ctx = StartContext { cwd: std::env::temp_dir(), bridge: None, tools: None, wake: Box::new(|| {}) };
         let mut b = ApiBackend::start(cfg, ctx).unwrap();
@@ -6473,6 +6535,7 @@ mod tests {
             request_timeout_s: 300,
             reasoning_effort: String::new(),
             openai_responses: false,
+        context_window: super::super::compact::DEFAULT_CONTEXT_WINDOW
         };
         let ctx = StartContext { cwd: std::env::temp_dir(), bridge: None, tools: None, wake: Box::new(|| {}) };
         let mut b = ApiBackend::start(cfg, ctx).unwrap();
@@ -6798,6 +6861,7 @@ mod tests {
                 request_timeout_s: 300,
                 reasoning_effort: String::new(),
                 openai_responses: false,
+            context_window: super::super::compact::DEFAULT_CONTEXT_WINDOW
             };
             let ctx = StartContext { cwd: std::env::temp_dir(), bridge: None, tools: None, wake: Box::new(|| {}) };
             let mut b = ApiBackend::start(cfg, ctx).unwrap();
@@ -6855,6 +6919,7 @@ mod tests {
             request_timeout_s: 300,
             reasoning_effort: String::new(),
             openai_responses: false,
+        context_window: super::super::compact::DEFAULT_CONTEXT_WINDOW
         };
         let ctx = StartContext { cwd: std::env::temp_dir(), bridge: None, tools: None, wake: Box::new(|| {}) };
         let mut b = ApiBackend::start(cfg, ctx).unwrap();
@@ -6923,6 +6988,7 @@ mod tests {
             request_timeout_s: 300,
             reasoning_effort: String::new(),
             openai_responses: false,
+        context_window: super::super::compact::DEFAULT_CONTEXT_WINDOW
         };
         let ctx = StartContext { cwd: std::env::temp_dir(), bridge: None, tools: None, wake: Box::new(|| {}) };
         let mut b = ApiBackend::start(cfg, ctx).unwrap();

@@ -13,6 +13,20 @@ pub fn header_height() -> f32 {
     Tokens::get().form_header_height
 }
 
+/// Android's compact window classes (under 600 dp wide or 480 dp tall): a phone held either way,
+/// or a narrow split. Matches [`solidcraft_ui_egui::phone::phone_sized`].
+pub fn compact_viewport(ctx: &egui::Context) -> bool {
+    let size = ctx.viewport_rect().size() * ctx.zoom_factor();
+    size.x.is_finite() && size.y.is_finite() && size.x > 0.0 && size.y > 0.0 && (size.x < 600.0 || size.y < 480.0)
+}
+
+/// A fingertip's minimum hit size (48 dp at interface scale 1), for close and footer actions on a
+/// compact viewport. Tokens: `form_close_size`.
+pub fn touch_target(ctx: &egui::Context) -> f32 {
+    let min = Tokens::get().form_close_size;
+    if compact_viewport(ctx) { min.max(48.0) } else { min }
+}
+
 /// Sanitize an input dimension. Tokens: `none`.
 pub fn dimension(value: f32) -> f32 {
     if value.is_finite() { value.max(0.0) } else { 0.0 }

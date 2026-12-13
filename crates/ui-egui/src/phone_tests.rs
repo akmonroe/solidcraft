@@ -368,3 +368,89 @@ fn with_the_keyboard_up_the_assistant_drawer_uses_most_of_the_view() {
     assert!(drawer.height() >= f.view.height() * 0.9, "prompt stays in view above the IME: drawer {drawer:?} view {:?}", f.view);
     assert_eq!(drawer.bottom(), f.view.bottom(), "drawer sits on the content bottom (above the IME inset)");
 }
+
+/// Preferences on a phone: the × and Cancel are at least a fingertip, and both a tap on × and
+/// Escape (the system Back key) close the card. Portrait and landscape.
+#[test]
+fn preferences_closes_by_touch_targets_and_escape_on_a_phone() {
+    for size in [PORTRAIT, LANDSCAPE] {
+        let mut h = phone(size);
+        assert_eq!(h.call("ui.prefs", json!({"open": "General"}))["ok"], true);
+        h.frames(4);
+        assert!(h.app.prefs_window.shell.open, "Preferences opens at {size:?}");
+        let close = rect_of("dialog:close").expect("close control");
+        assert!(close.width() >= TARGET && close.height() >= TARGET, "× is a fingertip at {size:?}: {close:?}");
+        let cancel = rect_of("prefs:cancel").or_else(|| rect_of("dialog:cancel")).expect("Cancel");
+        assert!(cancel.height() >= TARGET - 0.5, "Cancel is a fingertip tall at {size:?}: {cancel:?}");
+        click(&mut h, "dialog:close");
+        h.frames(4);
+        assert!(!h.app.prefs_window.shell.open, "× closes Preferences at {size:?}");
+
+        assert_eq!(h.call("ui.prefs", json!({"open": "General"}))["ok"], true);
+        h.frames(4);
+        assert!(h.app.prefs_window.shell.open);
+        h.step(&json!({"key": "Escape"})).unwrap();
+        h.frames(4);
+        assert!(!h.app.prefs_window.shell.open, "Escape (Back) closes Preferences at {size:?}");
+    }
+}
+
+fn phone_with_production_panels(size: (f32, f32)) -> Harness {
+    let mut h = phone(size);
+    let _ = h.app.disable_panel_runtime();
+    h.app.panel_layout_preferences = Default::default();
+    crate::panel_runtime::ensure_production(&mut h.app).unwrap();
+    h.frames(6);
+    h
+}
+
+fn prefs_closed_without_availability_error(h: &Harness) {
+    assert!(!h.app.prefs_window.shell.open, "Preferences must be closed");
+    assert!(h.app.prefs_window.shell.restore_error().is_none(), "no restore banner trapped on the window");
+    if let Some((text, _, error)) = &h.app.status {
+        assert!(
+            !( *error
+                && (text.contains("availability")
+                    || text.contains("not prepared")
+                    || text.contains("Couldn't restore")
+                    || text.contains("restore your layout"))),
+            "closing Preferences must not leave an availability restore error: {text}"
+        );
+    }
+}
+
+/// Portrait phone with the production panel host (never prepared for docked panels): opening
+/// Preferences and closing with ×, Cancel, then Back must always dismiss the window and must not
+/// surface the host-environment availability failure that used to trap the dialog.
+#[test]
+fn preferences_closes_on_phone_portrait_with_production_panels() {
+    let mut h = phone_with_production_panels(PORTRAIT);
+    assert!(h.app.phone.active(), "phone layout is on");
+    assert!(h.app.panel_runtime.is_some(), "production panels are enabled");
+
+    assert_eq!(h.call("ui.prefs", json!({"open": "General"}))["ok"], true);
+    h.frames(4);
+    assert!(h.app.prefs_window.shell.open);
+    click(&mut h, "dialog:close");
+    h.frames(4);
+    prefs_closed_without_availability_error(&h);
+
+    assert_eq!(h.call("ui.prefs", json!({"open": "General"}))["ok"], true);
+    h.frames(4);
+    assert!(h.app.prefs_window.shell.open);
+    let cancel = if handle_at("prefs:cancel").is_some() {
+        "prefs:cancel"
+    } else {
+        "dialog:cancel"
+    };
+    click(&mut h, cancel);
+    h.frames(4);
+    prefs_closed_without_availability_error(&h);
+
+    assert_eq!(h.call("ui.prefs", json!({"open": "General"}))["ok"], true);
+    h.frames(4);
+    assert!(h.app.prefs_window.shell.open);
+    h.step(&json!({"key": "Escape"})).unwrap();
+    h.frames(4);
+    prefs_closed_without_availability_error(&h);
+}
