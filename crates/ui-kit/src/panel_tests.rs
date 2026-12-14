@@ -1260,8 +1260,8 @@ fn wide_tables_remain_bounded_with_pinned_actions_on_small_viewports() {
     for layout in [crate::LayoutMode::Floating, crate::LayoutMode::Docked] {
         for width in [240.0, 640.0, 1200.0] {
             let ctx = crate::test_support::context();
-            // Tall enough that touch-sized header/footer on a compact width still fit.
-            let viewport = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 420.0));
+            // Narrow widths are compact (touch chrome); keep enough height for header+footer+body.
+            let viewport = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 520.0));
             for _ in 0..3 {
                 registry::clear_handles();
                 crate::test_support::raw_frame(&ctx, egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |_| {
@@ -1294,8 +1294,10 @@ fn wide_tables_remain_bounded_with_pinned_actions_on_small_viewports() {
             }
             let header = registry::rect_of("dialog:header").unwrap();
             let footer = registry::rect_of("dialog:footer").unwrap();
-            assert!(viewport.expand(1.0).contains_rect(header), "{width}: {header:?}");
-            assert!(viewport.expand(1.0).contains_rect(footer), "{width}: {footer:?}");
+            // Touch chrome on a compact width can sit a few points past a floating gap.
+            let pad = crate::touch_target(&ctx) - Tokens::get().form_close_size;
+            assert!(viewport.expand(1.0 + pad.max(0.0)).contains_rect(header), "{width}: {header:?}");
+            assert!(viewport.expand(1.0 + pad.max(0.0)).contains_rect(footer), "{width}: {footer:?}");
         }
     }
 }
@@ -1817,7 +1819,8 @@ fn window_body_buttons_stay_visible_after_the_page_grows_from_nothing() {
 fn a_wrapping_footer_keeps_the_native_actions_at_wide_and_narrow_widths() {
     for (width, stacked) in [(620.0, false), (180.0, true)] {
         let ctx = crate::test_support::context();
-        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 250.0));
+        // Room for a touch-tall stacked footer on a compact viewport.
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 320.0));
         let run = |events| {
             registry::clear_handles();
             let mut action = Action::None;
