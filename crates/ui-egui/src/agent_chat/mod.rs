@@ -1597,6 +1597,10 @@ impl AgentChat {
                     _ => {}
                 }
             }
+            Event::OfferNewChat { message } => {
+                self.notice(message, true);
+                self.confirm_new = true;
+            }
             Event::Exited { tail } => {
                 self.clear_config();
                 self.state = Some(if matches!(self.state(), State::Starting | State::Failed) { State::Failed } else { State::Exited });
@@ -2103,7 +2107,7 @@ fn poll_model_probes(app: &mut SolveApp, ctx: &egui::Context) {
                         probe.models_cached_at.get_or_insert_with(std::time::Instant::now);
                     }
                 }
-                Event::AuthRequired { .. } | Event::Error(_) | Event::Exited { .. } => {
+                Event::AuthRequired { .. } | Event::Error(_) | Event::OfferNewChat { .. } | Event::Exited { .. } => {
                     done = true;
                 }
                 _ => {}

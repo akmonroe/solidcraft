@@ -159,6 +159,10 @@ pub enum Event {
     },
     /// Something failed; the backend is still running unless [`Event::Exited`] follows.
     Error(String),
+    /// Context overflow after retries: show `message` and offer starting a new chat.
+    OfferNewChat {
+        message: String,
+    },
     /// It ended; its last error output.
     Exited {
         tail: Vec<String>,

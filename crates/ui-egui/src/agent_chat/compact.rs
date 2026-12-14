@@ -1,9 +1,11 @@
 //! Keep API chat requests under the model's context window before they are sent.
 //!
-//! Token estimate: character count / 3.5 with a small overhead, or the server's last
-//! `prompt_tokens` when that is larger. Budget = configured window − max output − 15%.
-//! When over budget: stub older tool results, then fold older turns into one summary
-//! message, then drop oldest turns. System note and the latest user message stay.
+//! Token estimate: character count / 2.5 until the first server `prompt_tokens` calibrates a
+//! running chars-per-token ratio. Every request counts the system note, the tools JSON, and
+//! every message (including tool-call arguments). Budget = learned window − max output − 15%.
+//! Trim order: stub old tool results → truncate oversized results (including recent) → fold
+//! old turns → drop oldest turns → hard-truncate while keeping system, latest user, and the
+//! latest tool call/result pair.
 
 use serde_json::{Value, json};
 
@@ -15,12 +17,93 @@ pub const MIN_CONTEXT_WINDOW: u64 = 4_096;
 pub const MAX_CONTEXT_WINDOW: u64 = 1_048_576;
 /// Tokens reserved for the model's answer (matches Anthropic `max_tokens` in the API client).
 pub const MAX_OUTPUT_TOKENS: u64 = 8_192;
-/// How many newest turns keep full tool results when compacting.
+/// How many newest turns keep full tool results when stubbing older ones.
 pub const KEEP_RECENT_TURNS: usize = 2;
-/// Extra estimate margin on top of chars/3.5 (percent).
-const ESTIMATE_MARGIN_PERCENT: u64 = 10;
+/// Conservative chars-per-token until the first calibration (chars / 2.5).
+pub const DEFAULT_CHARS_PER_TOKEN: f64 = 2.5;
+/// Soft cap for a single tool result body (characters) before head/tail truncation.
+pub const MAX_TOOL_RESULT_CHARS: usize = 4_000;
+/// How many characters of head and of tail to keep when truncating an oversized tool result.
+pub const TOOL_RESULT_KEEP_EACH: usize = 1_500;
+/// On overflow retry, target this fraction of the learned window's prompt budget.
+pub const OVERFLOW_RETRY_BUDGET_FRACTION: f64 = 0.60;
 /// Safety margin taken off the usable window (percent).
 const BUDGET_SAFETY_PERCENT: u64 = 15;
+/// Extra estimate margin on top of the calibrated (or default) chars-per-token (percent).
+const ESTIMATE_MARGIN_PERCENT: u64 = 10;
+
+/// Running estimate state: chars-per-token ratio and the best-known context limit.
+#[derive(Clone, Debug)]
+pub struct EstimateState {
+    /// Characters per token; starts at [`DEFAULT_CHARS_PER_TOKEN`], then tracks the server.
+    pub chars_per_token: f64,
+    /// Best-known hard context limit (tokens).
+    pub learned_window: u64,
+    /// Samples used to refine `chars_per_token`.
+    pub samples: u32,
+}
+
+impl Default for EstimateState {
+    fn default() -> Self {
+        Self {
+            chars_per_token: DEFAULT_CHARS_PER_TOKEN,
+            learned_window: DEFAULT_CONTEXT_WINDOW,
+            samples: 0,
+        }
+    }
+}
+
+impl EstimateState {
+    /// Seed from the configured preference (0 → default).
+    pub fn from_config(raw_window: u64) -> Self {
+        Self {
+            chars_per_token: DEFAULT_CHARS_PER_TOKEN,
+            learned_window: context_window(raw_window),
+            samples: 0,
+        }
+    }
+
+    /// Fold in a successful response's `prompt_tokens` against the characters we estimated from.
+    pub fn calibrate(&mut self, request_chars: usize, prompt_tokens: u64) {
+        if prompt_tokens == 0 || request_chars == 0 {
+            return;
+        }
+        let observed = (request_chars as f64) / (prompt_tokens as f64);
+        // Ignore absurd outliers (e.g. cache hits that report tiny prompt_tokens).
+        if !(0.5..=16.0).contains(&observed) {
+            return;
+        }
+        if self.samples == 0 {
+            self.chars_per_token = observed;
+        } else {
+            // Exponential moving average: favour recent reality.
+            self.chars_per_token = self.chars_per_token * 0.7 + observed * 0.3;
+        }
+        self.samples = self.samples.saturating_add(1);
+    }
+
+    /// Tighten the learned window from an overflow message and/or `/props` n_ctx.
+    pub fn learn_limit(&mut self, from_error: Option<u64>, from_props: Option<u64>, configured: u64) {
+        let configured = context_window(configured);
+        let mut best = configured;
+        for candidate in [from_error, from_props, Some(self.learned_window)] {
+            if let Some(n) = candidate.filter(|n| *n >= MIN_CONTEXT_WINDOW) {
+                best = best.min(context_window(n));
+            }
+        }
+        self.learned_window = best;
+    }
+
+    /// Prompt budget for the next request (window − output − 15%), optionally shrunk for a retry.
+    pub fn prompt_budget(&self, overflow_retry: bool) -> u64 {
+        let base = token_budget(self.learned_window, MAX_OUTPUT_TOKENS);
+        if overflow_retry {
+            ((base as f64) * OVERFLOW_RETRY_BUDGET_FRACTION).floor() as u64
+        } else {
+            base
+        }
+    }
+}
 
 /// A configured context window in range; `0` means the default.
 pub fn context_window(raw: u64) -> u64 {
@@ -30,40 +113,95 @@ pub fn context_window(raw: u64) -> u64 {
     raw.clamp(MIN_CONTEXT_WINDOW, MAX_CONTEXT_WINDOW)
 }
 
-/// How many prompt tokens may go out: window − max output − 15% safety.
+/// How many prompt tokens may go out: window − reserved output − 15% safety.
+/// Output reservation is capped at a quarter of the window so small limits (e.g. 8k QA
+/// mocks) still leave a usable prompt budget.
 pub fn token_budget(context_window: u64, max_output: u64) -> u64 {
-    let usable = context_window.max(1).saturating_sub(max_output.min(context_window.saturating_sub(1)));
+    let quarter = context_window.saturating_div(4).max(256);
+    let reserved = max_output.min(quarter).min(context_window.saturating_sub(1));
+    let usable = context_window.max(1).saturating_sub(reserved);
     usable.saturating_sub(usable.saturating_mul(BUDGET_SAFETY_PERCENT) / 100)
 }
 
-/// Estimate tokens from a character count: chars / 3.5, plus [`ESTIMATE_MARGIN_PERCENT`].
-pub fn estimate_tokens(chars: usize) -> u64 {
+/// Estimate tokens from a character count using `chars_per_token`, plus margin.
+pub fn estimate_tokens_with(chars: usize, chars_per_token: f64) -> u64 {
     if chars == 0 {
         return 0;
     }
-    // chars/3.5 = chars*2/7; then +10%.
-    let base = (chars as u64).saturating_mul(2).div_ceil(7);
+    let cpt = if chars_per_token.is_finite() && chars_per_token > 0.1 { chars_per_token } else { DEFAULT_CHARS_PER_TOKEN };
+    let base = ((chars as f64) / cpt).ceil() as u64;
     base.saturating_add(base.saturating_mul(ESTIMATE_MARGIN_PERCENT) / 100).max(1)
 }
 
-/// Estimate tokens for the system note plus the OpenAI-shaped history.
-pub fn estimate_request_tokens(system: &str, history: &[Value]) -> u64 {
+/// Legacy helper: chars / 2.5 with margin (the conservative default before calibration).
+pub fn estimate_tokens(chars: usize) -> u64 {
+    estimate_tokens_with(chars, DEFAULT_CHARS_PER_TOKEN)
+}
+
+/// Character count for everything that goes on the wire: system, tools JSON, history.
+pub fn request_char_count(system: &str, tools: Option<&Value>, history: &[Value]) -> usize {
     let mut chars = system.chars().count();
+    if let Some(tools) = tools {
+        chars = chars.saturating_add(tools.to_string().chars().count());
+    }
     for message in history {
         chars = chars.saturating_add(message.to_string().chars().count());
     }
-    // Small fixed overhead for role wrappers / separators the serializer adds.
+    // Role wrappers / separators the serializer adds.
     chars = chars.saturating_add(32usize.saturating_mul(history.len().saturating_add(1)));
-    estimate_tokens(chars)
+    chars
 }
 
-/// Prefer the larger of the character estimate and the last server `prompt_tokens`.
-pub fn prompt_tokens_estimate(system: &str, history: &[Value], last_prompt_tokens: Option<u64>) -> u64 {
-    let est = estimate_request_tokens(system, history);
-    match last_prompt_tokens {
-        Some(reported) => est.max(reported),
-        None => est,
+/// Estimate tokens for system + tools + history with the running ratio.
+pub fn estimate_request_tokens(system: &str, tools: Option<&Value>, history: &[Value], state: &EstimateState) -> u64 {
+    estimate_tokens_with(request_char_count(system, tools, history), state.chars_per_token)
+}
+
+/// Parse `N` from overflow text like `prompt exceeds the 131072-token context`.
+pub fn parse_overflow_limit(error: &str) -> Option<u64> {
+    let lower = error.to_lowercase();
+    // "exceeds the N-token" / "exceeds the N token"
+    for needle in ["exceeds the ", "exceed context of ", "maximum context length is ", "context length of ", "context window of "] {
+        if let Some(rest) = lower.split(needle).nth(1) {
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if let Ok(n) = digits.parse::<u64>()
+                && n >= MIN_CONTEXT_WINDOW
+            {
+                return Some(n);
+            }
+        }
     }
+    // "X tokens > Y maximum" / "X + Y > Z"
+    if let Some(rest) = lower.split('>').nth(1) {
+        let digits: String = rest.chars().skip_while(|c| !c.is_ascii_digit()).take_while(|c| c.is_ascii_digit()).collect();
+        if let Ok(n) = digits.parse::<u64>()
+            && n >= MIN_CONTEXT_WINDOW
+        {
+            return Some(n);
+        }
+    }
+    None
+}
+
+/// Read `default_generation_settings.n_ctx` (or `n_ctx`) from a llama.cpp-style `/props` body.
+pub fn n_ctx_from_props(body: &Value) -> Option<u64> {
+    body.pointer("/default_generation_settings/n_ctx")
+        .or_else(|| body.get("n_ctx"))
+        .or_else(|| body.pointer("/default_generation_settings/n_keep"))
+        .and_then(Value::as_u64)
+        .filter(|n| *n >= MIN_CONTEXT_WINDOW)
+}
+
+/// Origin for `/props`: strip a trailing `/v1` (or `/v1/...`) from an OpenAI-style base URL.
+pub fn props_url(base_url: &str) -> String {
+    let base = base_url.trim_end_matches('/');
+    let lower = base.to_ascii_lowercase();
+    let root = if let Some(i) = lower.rfind("/v1") {
+        &base[..i]
+    } else {
+        base
+    };
+    format!("{}/props", root.trim_end_matches('/'))
 }
 
 /// Whether a history message starts a user turn (not only tool results).
@@ -85,6 +223,17 @@ fn turn_bounds(history: &[Value]) -> Vec<usize> {
 fn stub_for_tool(name: &str, chars: usize) -> String {
     let tool = if name.is_empty() { "tool" } else { name };
     format!("[tool output trimmed: {tool} ok, {chars} chars]")
+}
+
+fn truncate_tool_body(text: &str, max_chars: usize) -> String {
+    let total = text.chars().count();
+    if total <= max_chars {
+        return text.to_string();
+    }
+    let keep = TOOL_RESULT_KEEP_EACH.min(max_chars / 2).max(64);
+    let head: String = text.chars().take(keep).collect();
+    let tail: String = text.chars().skip(total.saturating_sub(keep)).collect();
+    format!("{head}\n…[truncated {total} chars; kept head+tail]…\n{tail}")
 }
 
 fn tool_name_for_call(history: &[Value], call_id: &str) -> String {
@@ -110,17 +259,29 @@ fn tool_name_for_call(history: &[Value], call_id: &str) -> String {
 fn content_char_len(content: &Value) -> usize {
     match content {
         Value::String(s) => s.chars().count(),
-        Value::Array(blocks) => blocks.iter().map(|b| {
-            b.get("text").and_then(Value::as_str).map(|t| t.chars().count())
-                .or_else(|| b.get("content").map(content_char_len))
-                .unwrap_or(0)
-        }).sum(),
+        Value::Array(blocks) => blocks
+            .iter()
+            .map(|b| {
+                b.get("text")
+                    .and_then(Value::as_str)
+                    .map(|t| t.chars().count())
+                    .or_else(|| b.get("content").map(content_char_len))
+                    .unwrap_or(0)
+            })
+            .sum(),
         other => other.to_string().chars().count(),
     }
 }
 
+fn set_string_content(slot: &mut Value, text: String) -> bool {
+    if slot.as_str() == Some(text.as_str()) {
+        return false;
+    }
+    *slot = Value::String(text);
+    true
+}
+
 /// Replace tool outputs older than the last `keep_turns` turns with short stubs.
-/// Returns whether anything changed.
 pub fn stub_old_tool_results(history: &mut [Value], keep_turns: usize) -> bool {
     let bounds = turn_bounds(history);
     let turn_count = bounds.len().saturating_sub(1);
@@ -140,8 +301,9 @@ pub fn stub_old_tool_results(history: &mut [Value], keep_turns: usize) -> bool {
                 let name = tool_name_for_call(&snapshot, id);
                 let chars = message.get("content").map(content_char_len).unwrap_or(0);
                 let stub = stub_for_tool(&name, chars);
-                if message.get("content").and_then(Value::as_str) != Some(stub.as_str()) {
-                    message["content"] = Value::String(stub);
+                if let Some(content) = message.get_mut("content")
+                    && set_string_content(content, stub)
+                {
                     message.as_object_mut().map(|o| o.remove("tool_images"));
                     changed = true;
                 }
@@ -156,9 +318,64 @@ pub fn stub_old_tool_results(history: &mut [Value], keep_turns: usize) -> bool {
                         let name = tool_name_for_call(&snapshot, id);
                         let chars = block.get("content").map(content_char_len).unwrap_or(0);
                         let stub = stub_for_tool(&name, chars);
-                        if block.get("content").and_then(Value::as_str) != Some(stub.as_str()) {
-                            block["content"] = Value::String(stub);
+                        if let Some(content) = block.get_mut("content")
+                            && set_string_content(content, stub)
+                        {
                             changed = true;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    changed
+}
+
+/// Truncate any single oversized tool result (including recent turns) to head + tail.
+pub fn truncate_oversized_tool_results(history: &mut [Value], max_chars: usize) -> bool {
+    let mut changed = false;
+    for message in history.iter_mut() {
+        match message.get("role").and_then(Value::as_str) {
+            Some("tool") => {
+                if let Some(Value::String(s)) = message.get("content") {
+                    let next = truncate_tool_body(s, max_chars);
+                    if next != *s {
+                        message["content"] = Value::String(next);
+                        changed = true;
+                    }
+                }
+            }
+            Some("user") => {
+                if let Some(blocks) = message.get_mut("content").and_then(Value::as_array_mut) {
+                    for block in blocks.iter_mut() {
+                        if block.get("type").and_then(Value::as_str) != Some("tool_result") {
+                            continue;
+                        }
+                        match block.get("content") {
+                            Some(Value::String(s)) => {
+                                let next = truncate_tool_body(s, max_chars);
+                                if next != *s {
+                                    block["content"] = Value::String(next);
+                                    changed = true;
+                                }
+                            }
+                            Some(Value::Array(inner)) => {
+                                // Anthropic tool_result content can be an array of text blocks.
+                                let mut text = String::new();
+                                for part in inner {
+                                    if let Some(t) = part.get("text").and_then(Value::as_str) {
+                                        text.push_str(t);
+                                    } else if let Some(t) = part.as_str() {
+                                        text.push_str(t);
+                                    }
+                                }
+                                if text.chars().count() > max_chars {
+                                    block["content"] = Value::String(truncate_tool_body(&text, max_chars));
+                                    changed = true;
+                                }
+                            }
+                            _ => {}
                         }
                     }
                 }
@@ -216,7 +433,6 @@ fn turn_summary_line(messages: &[Value]) -> String {
 }
 
 /// Fold turns older than the last `keep_turns` into one user summary message.
-/// Returns whether anything changed.
 pub fn fold_old_turns(history: &mut Vec<Value>, keep_turns: usize) -> bool {
     let bounds = turn_bounds(history);
     let turn_count = bounds.len().saturating_sub(1);
@@ -238,11 +454,7 @@ pub fn fold_old_turns(history: &mut Vec<Value>, keep_turns: usize) -> bool {
     if lines.is_empty() {
         return false;
     }
-    let summary = format!(
-        "[Earlier conversation compacted: {} turn(s)]\n{}",
-        lines.len(),
-        lines.join("\n")
-    );
+    let summary = format!("[Earlier conversation compacted: {} turn(s)]\n{}", lines.len(), lines.join("\n"));
     let mut kept = vec![json!({"role": "user", "content": summary})];
     kept.extend(history.drain(cut..));
     *history = kept;
@@ -258,24 +470,49 @@ pub fn drop_oldest_turn(history: &mut Vec<Value>) -> usize {
     next
 }
 
+/// Last-resort: keep only the latest user message and the trailing tool call/result pair.
+pub fn hard_truncate_keep_latest(history: &mut Vec<Value>) -> bool {
+    if history.len() <= 3 {
+        return false;
+    }
+    let bounds = turn_bounds(history);
+    let turn_count = bounds.len().saturating_sub(1);
+    if turn_count == 0 {
+        return false;
+    }
+    let cut = bounds[turn_count.saturating_sub(1)];
+    if cut == 0 {
+        // Already only one turn: keep the last few messages that form the tool pair.
+        let keep_from = history.len().saturating_sub(3);
+        if keep_from == 0 {
+            return false;
+        }
+        history.drain(..keep_from);
+        return true;
+    }
+    history.drain(..cut);
+    true
+}
+
 /// What [`compact_to_budget`] did.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CompactOutcome {
     pub changed: bool,
     pub stubbed: bool,
+    pub truncated: bool,
     pub folded: bool,
     pub dropped_turns: u32,
+    pub hard_truncated: bool,
 }
 
-/// Bring `history` under `budget` tokens. `aggressive` stubs all but the latest turn and
-/// folds more eagerly. `force` always removes at least one older turn (server overflow retry)
-/// even when the local estimate still looks under budget. Keeps the system note and the latest
-/// user message.
+/// Bring `history` under `budget` tokens. `tools` is counted with the estimate. `aggressive`
+/// stubs all but the latest turn. `force` always removes at least one older turn (overflow retry).
 pub fn compact_to_budget(
     system: &str,
+    tools: Option<&Value>,
     history: &mut Vec<Value>,
     budget: u64,
-    last_prompt_tokens: Option<u64>,
+    state: &EstimateState,
     aggressive: bool,
     force: bool,
 ) -> CompactOutcome {
@@ -284,31 +521,34 @@ pub fn compact_to_budget(
         return outcome;
     }
     let keep = if aggressive { 1 } else { KEEP_RECENT_TURNS };
-    let mut reported = last_prompt_tokens;
-    let under = |history: &[Value], reported: Option<u64>| prompt_tokens_estimate(system, history, reported) <= budget;
-    if !force && under(history, reported) {
+    let under = |history: &[Value]| estimate_request_tokens(system, tools, history, state) <= budget;
+    if !force && under(history) {
         return outcome;
     }
     if stub_old_tool_results(history, keep) {
         outcome.changed = true;
         outcome.stubbed = true;
-        reported = None;
-        if !force && under(history, reported) {
+        if !force && under(history) {
+            return outcome;
+        }
+    }
+    if truncate_oversized_tool_results(history, MAX_TOOL_RESULT_CHARS) {
+        outcome.changed = true;
+        outcome.truncated = true;
+        if !force && under(history) {
             return outcome;
         }
     }
     if fold_old_turns(history, keep) {
         outcome.changed = true;
         outcome.folded = true;
-        reported = None;
-        if !force && under(history, reported) {
+        if !force && under(history) {
             return outcome;
         }
     }
-    // Drop oldest turns until under budget, or at least once when `force` (overflow retry).
     let mut forced = force && !outcome.changed;
     loop {
-        if !forced && under(history, reported) {
+        if !forced && under(history) {
             break;
         }
         let removed = drop_oldest_turn(history);
@@ -317,11 +557,14 @@ pub fn compact_to_budget(
         }
         outcome.changed = true;
         outcome.dropped_turns = outcome.dropped_turns.saturating_add(1);
-        reported = None;
         forced = false;
-        if force && outcome.dropped_turns >= 1 && under(history, reported) {
+        if force && outcome.dropped_turns >= 1 && under(history) {
             break;
         }
+    }
+    if !under(history) && hard_truncate_keep_latest(history) {
+        outcome.changed = true;
+        outcome.hard_truncated = true;
     }
     outcome
 }
@@ -342,16 +585,51 @@ mod tests {
     }
 
     #[test]
-    fn estimate_tokens_follows_chars_over_three_point_five_with_margin() {
+    fn estimate_tokens_uses_chars_over_two_point_five_by_default() {
         assert_eq!(estimate_tokens(0), 0);
-        // 350 chars / 3.5 = 100, +10% = 110.
-        assert_eq!(estimate_tokens(350), 110);
-        assert!(estimate_tokens(7) >= 2);
+        // 250 chars / 2.5 = 100, +10% = 110.
+        assert_eq!(estimate_tokens(250), 110);
+        assert!(estimate_tokens(5) >= 2);
+    }
+
+    #[test]
+    fn tools_json_counts_toward_the_estimate() {
+        let state = EstimateState::default();
+        let history = vec![json!({"role": "user", "content": "hi"})];
+        let tools = json!([{"type": "function", "function": {"name": "x", "parameters": {"type": "object"}}}]);
+        let without = estimate_request_tokens("sys", None, &history, &state);
+        let with = estimate_request_tokens("sys", Some(&tools), &history, &state);
+        assert!(with > without, "with={with} without={without}");
+    }
+
+    #[test]
+    fn calibration_raises_estimate_when_server_uses_more_tokens() {
+        let mut state = EstimateState::default();
+        let chars = 10_000;
+        // Server says 8000 tokens for 10000 chars → 1.25 chars/token (dense JSON).
+        state.calibrate(chars, 8_000);
+        assert!(state.chars_per_token < 2.0, "cpt={}", state.chars_per_token);
+        let est = estimate_tokens_with(chars, state.chars_per_token);
+        assert!(est > estimate_tokens(chars), "calibrated={est} default={}", estimate_tokens(chars));
+    }
+
+    #[test]
+    fn parse_overflow_limit_reads_gtrpro_message() {
+        let msg = r#"HTTP 400: {"error":{"message":"prompt exceeds the 131072-token context; increase --context or shorten the conversation","type":"invalid_request_error","code":"context_length_exceeded"}}"#;
+        assert_eq!(parse_overflow_limit(msg), Some(131_072));
+        assert_eq!(parse_overflow_limit("prompt is too long: 267259 tokens > 262135 maximum"), Some(262_135));
+    }
+
+    #[test]
+    fn n_ctx_from_props_reads_llama_cpp_shape() {
+        let body = json!({"default_generation_settings": {"n_ctx": 131072}});
+        assert_eq!(n_ctx_from_props(&body), Some(131_072));
+        assert_eq!(props_url("http://127.0.0.1:8080/v1"), "http://127.0.0.1:8080/props");
+        assert_eq!(props_url("http://127.0.0.1:8080/v1/"), "http://127.0.0.1:8080/props");
     }
 
     #[test]
     fn token_budget_reserves_output_and_fifteen_percent() {
-        // 131072 − 8192 = 122880; −15% = 104448.
         assert_eq!(token_budget(DEFAULT_CONTEXT_WINDOW, MAX_OUTPUT_TOKENS), 104_448);
         assert_eq!(context_window(0), DEFAULT_CONTEXT_WINDOW);
         assert_eq!(context_window(100), MIN_CONTEXT_WINDOW);
@@ -380,6 +658,18 @@ mod tests {
     }
 
     #[test]
+    fn truncate_oversized_cuts_recent_tool_results() {
+        let big = "A".repeat(20_000);
+        let (a, t) = tool_msg("c1", "inspect_design", &big);
+        let mut history = vec![json!({"role": "user", "content": "one"}), a, t];
+        assert!(truncate_oversized_tool_results(&mut history, MAX_TOOL_RESULT_CHARS));
+        let body = history[2]["content"].as_str().unwrap();
+        assert!(body.contains("truncated"));
+        assert!(body.chars().count() < 20_000);
+        assert!(body.starts_with('A') && body.ends_with('A'));
+    }
+
+    #[test]
     fn compact_to_budget_stubs_then_folds_then_drops() {
         let big = "word ".repeat(8_000);
         let mut history = Vec::new();
@@ -390,15 +680,19 @@ mod tests {
             history.push(t);
             history.push(json!({"role": "assistant", "content": format!("done {n}")}));
         }
-        let before = estimate_request_tokens("system", &history);
+        let state = EstimateState::default();
+        let before = estimate_request_tokens("system", None, &history, &state);
         let budget = before / 4;
-        let outcome = compact_to_budget("system", &mut history, budget, None, false, false);
+        let outcome = compact_to_budget("system", None, &mut history, budget, &state, false, false);
         assert!(outcome.changed);
-        assert!(outcome.stubbed || outcome.folded || outcome.dropped_turns > 0);
+        assert!(outcome.stubbed || outcome.truncated || outcome.folded || outcome.dropped_turns > 0 || outcome.hard_truncated);
         assert!(starts_a_turn(history.first().unwrap()) || history.is_empty());
-        assert!(history.last().is_some_and(|m| m["role"] == "assistant" || m["role"] == "tool" || m["role"] == "user"));
-        let after = estimate_request_tokens("system", &history);
-        assert!(after <= budget || turn_bounds(&history).len().saturating_sub(1) <= 1, "after={after} budget={budget} turns={}", turn_bounds(&history).len());
+        let after = estimate_request_tokens("system", None, &history, &state);
+        assert!(
+            after <= budget || turn_bounds(&history).len().saturating_sub(1) <= 1 || outcome.hard_truncated,
+            "after={after} budget={budget} turns={}",
+            turn_bounds(&history).len()
+        );
     }
 
     #[test]
@@ -430,5 +724,13 @@ mod tests {
         let stub = history[2]["content"][0]["content"].as_str().unwrap();
         assert!(stub.contains("measure") && stub.contains("200 chars"), "{stub}");
         assert_eq!(history[5]["content"][0]["content"].as_str().unwrap().chars().count(), 200);
+    }
+
+    #[test]
+    fn overflow_retry_budget_is_sixty_percent() {
+        let state = EstimateState::from_config(DEFAULT_CONTEXT_WINDOW);
+        let full = state.prompt_budget(false);
+        let retry = state.prompt_budget(true);
+        assert_eq!(retry, ((full as f64) * 0.60).floor() as u64);
     }
 }

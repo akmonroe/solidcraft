@@ -1,0 +1,5 @@
+{
+  "en": {
+    "ui.ai_context_window_hint": "Tokens the model can hold at once. The chat counts the system note, tools, and every message, then trims older tool results first. Default 131072 matches local flash-next; the chat also learns the server's real limit."
+  }
+}
