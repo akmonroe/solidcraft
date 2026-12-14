@@ -25,8 +25,11 @@ pub const DEFAULT_CHARS_PER_TOKEN: f64 = 2.5;
 pub const MAX_TOOL_RESULT_CHARS: usize = 4_000;
 /// How many characters of head and of tail to keep when truncating an oversized tool result.
 pub const TOOL_RESULT_KEEP_EACH: usize = 1_500;
-/// On overflow retry, target this fraction of the learned window's prompt budget.
-pub const OVERFLOW_RETRY_BUDGET_FRACTION: f64 = 0.60;
+/// Overflow retry budgets as fractions of the normal prompt budget (attempt 1, 2, 3).
+pub const OVERFLOW_RETRY_BUDGET_FRACTIONS: [f64; 3] = [0.60, 0.40, 0.25];
+/// User message inserted when compaction would otherwise leave no user query.
+pub const SYNTHETIC_USER_AFTER_COMPACT: &str =
+    "[Continued after compaction] Please continue the current task with the tool results below.";
 /// Safety margin taken off the usable window (percent).
 const BUDGET_SAFETY_PERCENT: u64 = 15;
 /// Extra estimate margin on top of the calibrated (or default) chars-per-token (percent).
@@ -94,14 +97,15 @@ impl EstimateState {
         self.learned_window = best;
     }
 
-    /// Prompt budget for the next request (window − output − 15%), optionally shrunk for a retry.
-    pub fn prompt_budget(&self, overflow_retry: bool) -> u64 {
+    /// Prompt budget for the next request (window − output − 15%).
+    /// `overflow_attempt` 0 = full budget; 1..=3 = 60% / 40% / 25% of that budget.
+    pub fn prompt_budget(&self, overflow_attempt: u32) -> u64 {
         let base = token_budget(self.learned_window, MAX_OUTPUT_TOKENS);
-        if overflow_retry {
-            ((base as f64) * OVERFLOW_RETRY_BUDGET_FRACTION).floor() as u64
-        } else {
-            base
+        if overflow_attempt == 0 {
+            return base;
         }
+        let idx = (overflow_attempt as usize - 1).min(OVERFLOW_RETRY_BUDGET_FRACTIONS.len() - 1);
+        ((base as f64) * OVERFLOW_RETRY_BUDGET_FRACTIONS[idx]).floor() as u64
     }
 }
 
@@ -470,27 +474,199 @@ pub fn drop_oldest_turn(history: &mut Vec<Value>) -> usize {
     next
 }
 
-/// Last-resort: keep only the latest user message and the trailing tool call/result pair.
-pub fn hard_truncate_keep_latest(history: &mut Vec<Value>) -> bool {
-    if history.len() <= 3 {
-        return false;
-    }
-    let bounds = turn_bounds(history);
-    let turn_count = bounds.len().saturating_sub(1);
-    if turn_count == 0 {
-        return false;
-    }
-    let cut = bounds[turn_count.saturating_sub(1)];
-    if cut == 0 {
-        // Already only one turn: keep the last few messages that form the tool pair.
-        let keep_from = history.len().saturating_sub(3);
-        if keep_from == 0 {
-            return false;
+/// Whether history contains a real user query (not only tool-result user blocks).
+pub fn has_user_query(history: &[Value]) -> bool {
+    history.iter().any(starts_a_turn)
+}
+
+fn assistant_tool_call_ids(message: &Value) -> Vec<String> {
+    let mut ids = Vec::new();
+    if let Some(calls) = message.get("tool_calls").and_then(Value::as_array) {
+        for call in calls {
+            if let Some(id) = call.get("id").and_then(Value::as_str) {
+                ids.push(id.to_string());
+            }
         }
-        history.drain(..keep_from);
+    }
+    if let Some(blocks) = message.get("content").and_then(Value::as_array) {
+        for block in blocks {
+            if block.get("type").and_then(Value::as_str) == Some("tool_use")
+                && let Some(id) = block.get("id").and_then(Value::as_str)
+            {
+                ids.push(id.to_string());
+            }
+        }
+    }
+    ids
+}
+
+fn tool_call_id_of(message: &Value) -> Option<&str> {
+    message.get("tool_call_id").and_then(Value::as_str)
+}
+
+/// Rebuild history so OpenAI chat templates accept it: a user query first, then only
+/// assistant/tool pairs whose `tool_call_id`s match. Orphan tool or assistant messages go.
+/// If the latest user query was lost, inserts [`SYNTHETIC_USER_AFTER_COMPACT`].
+pub fn ensure_chat_shape(history: &mut Vec<Value>) -> bool {
+    let before = history.clone();
+    if history.is_empty() {
+        history.push(json!({"role": "user", "content": SYNTHETIC_USER_AFTER_COMPACT}));
         return true;
     }
-    history.drain(..cut);
+    let user_idx = history.iter().rposition(starts_a_turn);
+    let (user_msg, rest_start) = match user_idx {
+        Some(i) => (history[i].clone(), i + 1),
+        None => {
+            let summary = turn_summary_line(history);
+            (
+                json!({"role": "user", "content": format!("{SYNTHETIC_USER_AFTER_COMPACT}\n{summary}")}),
+                0,
+            )
+        }
+    };
+    let rest = history.get(rest_start..).unwrap_or(&[]).to_vec();
+    let mut out = vec![user_msg];
+    let mut i = 0usize;
+    while i < rest.len() {
+        let msg = &rest[i];
+        match msg.get("role").and_then(Value::as_str) {
+            Some("assistant") => {
+                let ids = assistant_tool_call_ids(msg);
+                if ids.is_empty() {
+                    out.push(msg.clone());
+                    i += 1;
+                    continue;
+                }
+                let mut remaining: std::collections::HashSet<String> = ids.into_iter().collect();
+                let mut tools = Vec::new();
+                let mut j = i + 1;
+                while j < rest.len() && rest[j].get("role").and_then(Value::as_str) == Some("tool") {
+                    if let Some(tid) = tool_call_id_of(&rest[j])
+                        && remaining.remove(tid)
+                    {
+                        tools.push(rest[j].clone());
+                    }
+                    j += 1;
+                    if remaining.is_empty() {
+                        break;
+                    }
+                }
+                if tools.is_empty() {
+                    // Drop orphan tool_calls; keep plain text if any.
+                    let mut cleaned = msg.clone();
+                    if let Some(obj) = cleaned.as_object_mut() {
+                        obj.remove("tool_calls");
+                        let empty = match obj.get("content") {
+                            None | Some(Value::Null) => true,
+                            Some(Value::String(s)) => s.trim().is_empty(),
+                            Some(Value::Array(a)) => a.is_empty(),
+                            _ => false,
+                        };
+                        if empty {
+                            obj.insert("content".into(), Value::String("[tool call removed during compaction]".into()));
+                        }
+                    }
+                    out.push(cleaned);
+                    i = j.max(i + 1);
+                } else {
+                    out.push(msg.clone());
+                    out.extend(tools);
+                    i = j;
+                }
+            }
+            Some("tool") => {
+                // Orphan tool without a matching assistant call — skip.
+                i += 1;
+            }
+            Some("user") => {
+                out.push(msg.clone());
+                i += 1;
+            }
+            _ => {
+                out.push(msg.clone());
+                i += 1;
+            }
+        }
+    }
+    if !out.first().is_some_and(starts_a_turn) {
+        out.insert(0, json!({"role": "user", "content": SYNTHETIC_USER_AFTER_COMPACT}));
+    }
+    let changed = out != before;
+    *history = out;
+    changed
+}
+
+/// Last-resort: keep the latest user message and at most the latest tool call/result pair.
+/// Never drops the user query (inserts a synthetic one if needed).
+pub fn hard_truncate_keep_latest(history: &mut Vec<Value>) -> bool {
+    let before = history.clone();
+    let user_idx = history.iter().rposition(starts_a_turn);
+    let (user, rest) = match user_idx {
+        Some(i) => (history[i].clone(), history[i + 1..].to_vec()),
+        None => {
+            ensure_chat_shape(history);
+            return true;
+        }
+    };
+    let mut kept_tail = Vec::new();
+    if let Some(last_asst) = rest.iter().rposition(|m| {
+        m.get("role").and_then(Value::as_str) == Some("assistant") && !assistant_tool_call_ids(m).is_empty()
+    }) {
+        let ids = assistant_tool_call_ids(&rest[last_asst]);
+        let mut remaining: std::collections::HashSet<String> = ids.into_iter().collect();
+        kept_tail.push(rest[last_asst].clone());
+        for m in rest.iter().skip(last_asst + 1) {
+            match m.get("role").and_then(Value::as_str) {
+                Some("tool") => {
+                    if let Some(tid) = tool_call_id_of(m)
+                        && remaining.remove(tid)
+                    {
+                        kept_tail.push(m.clone());
+                    }
+                }
+                Some("assistant") => kept_tail.push(m.clone()),
+                _ => {}
+            }
+        }
+    } else if let Some(last) = rest.last().filter(|m| m.get("role").and_then(Value::as_str) == Some("assistant")) {
+        kept_tail.push(last.clone());
+    }
+    *history = std::iter::once(user).chain(kept_tail).collect();
+    ensure_chat_shape(history);
+    *history != before
+}
+
+/// Aggressively shrink for an overflow retry that did not get smaller on its own.
+pub fn force_shrink_for_retry(history: &mut Vec<Value>, max_tool_chars: usize) -> bool {
+    let mut changed = false;
+    changed |= truncate_oversized_tool_results(history, max_tool_chars);
+    changed |= stub_old_tool_results(history, 1);
+    changed |= hard_truncate_keep_latest(history);
+    changed |= truncate_oversized_tool_results(history, max_tool_chars.min(500).max(200));
+    changed |= ensure_chat_shape(history);
+    changed
+}
+
+/// Replace history with a single synthetic user message summarizing what was there.
+/// Always keeps the latest user query text so the server still sees a real task.
+pub fn emergency_shrink(history: &mut Vec<Value>) -> bool {
+    let latest_user = history
+        .iter()
+        .rev()
+        .find(|m| starts_a_turn(m))
+        .and_then(|m| m.get("content").and_then(Value::as_str))
+        .map(|s| s.chars().take(500).collect::<String>())
+        .filter(|s| !s.trim().is_empty());
+    let summary = match latest_user {
+        Some(task) if task.contains("Continued after compaction") => {
+            // Already synthetic — keep it, don't nest forever.
+            task
+        }
+        Some(task) => format!("{SYNTHETIC_USER_AFTER_COMPACT}\nCurrent task: {task}"),
+        None if history.is_empty() => SYNTHETIC_USER_AFTER_COMPACT.to_string(),
+        None => format!("{SYNTHETIC_USER_AFTER_COMPACT}\n{}", turn_summary_line(history)),
+    };
+    *history = vec![json!({"role": "user", "content": summary})];
     true
 }
 
@@ -565,6 +741,10 @@ pub fn compact_to_budget(
     if !under(history) && hard_truncate_keep_latest(history) {
         outcome.changed = true;
         outcome.hard_truncated = true;
+    }
+    // Always leave a valid OpenAI chat shape (user query + paired tool results).
+    if ensure_chat_shape(history) {
+        outcome.changed = true;
     }
     outcome
 }
@@ -727,10 +907,54 @@ mod tests {
     }
 
     #[test]
-    fn overflow_retry_budget_is_sixty_percent() {
+    fn overflow_retry_budgets_escalate_downward() {
         let state = EstimateState::from_config(DEFAULT_CONTEXT_WINDOW);
-        let full = state.prompt_budget(false);
-        let retry = state.prompt_budget(true);
-        assert_eq!(retry, ((full as f64) * 0.60).floor() as u64);
+        let full = state.prompt_budget(0);
+        assert_eq!(state.prompt_budget(1), ((full as f64) * 0.60).floor() as u64);
+        assert_eq!(state.prompt_budget(2), ((full as f64) * 0.40).floor() as u64);
+        assert_eq!(state.prompt_budget(3), ((full as f64) * 0.25).floor() as u64);
+        assert!(state.prompt_budget(1) > state.prompt_budget(2));
+        assert!(state.prompt_budget(2) > state.prompt_budget(3));
+    }
+
+    #[test]
+    fn hard_truncate_never_drops_the_latest_user_message() {
+        let (a1, t1) = tool_msg("c1", "inspect", &"X".repeat(500));
+        let (a2, t2) = tool_msg("c2", "inspect", &"Y".repeat(500));
+        let (a3, t3) = tool_msg("c3", "inspect", &"Z".repeat(500));
+        let mut history = vec![
+            json!({"role": "user", "content": "build a bracket"}),
+            a1,
+            t1,
+            a2,
+            t2,
+            a3,
+            t3,
+        ];
+        assert!(hard_truncate_keep_latest(&mut history));
+        assert!(has_user_query(&history), "{history:?}");
+        assert_eq!(history[0]["content"], "build a bracket");
+        assert!(history.iter().any(|m| m["role"] == "tool"));
+        // Orphan tools without matching assistant are removed.
+        let mut orphan = vec![
+            json!({"role": "tool", "tool_call_id": "x", "content": "orphan"}),
+            json!({"role": "assistant", "content": "hi"}),
+        ];
+        assert!(ensure_chat_shape(&mut orphan));
+        assert!(has_user_query(&orphan));
+        assert!(!orphan.iter().any(|m| m["role"] == "tool" && m["tool_call_id"] == "x"));
+    }
+
+    #[test]
+    fn force_shrink_for_retry_reduces_chars() {
+        let big = "G".repeat(20_000);
+        let (a1, t1) = tool_msg("c1", "inspect", &big);
+        let (a2, t2) = tool_msg("c2", "inspect", &big);
+        let mut history = vec![json!({"role": "user", "content": "task"}), a1, t1, a2, t2];
+        let before = request_char_count("sys", None, &history);
+        assert!(force_shrink_for_retry(&mut history, 800));
+        let after = request_char_count("sys", None, &history);
+        assert!(after < before, "before={before} after={after}");
+        assert!(has_user_query(&history));
     }
 }

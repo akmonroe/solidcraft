@@ -8,11 +8,22 @@ gufo-flashnext / gtrpro returns on overflow:
   HTTP 400 {"error":{"message":"prompt exceeds the N-token context; ...",
                      "type":"invalid_request_error","code":"context_length_exceeded"}}
 
+Also rejects requests with no user message the same way the real server does:
+
+  HTTP 400 {"error":{"message":"No user query found in messages.",
+                     "type":"invalid_request_error","code":"invalid_prompt"}}
+
 Token estimate: len(request_body_bytes) // --bytes-per-token (default 2).
+
+By default GET /props returns n_ctx equal to --limit. Pass --proxy-props to forward
+/props to the upstream server so QA can exercise overflow-message limit learning.
 
 Usage:
   scripts/mock-small-ctx-server.py --listen 127.0.0.1:18080 \\
       --upstream http://127.0.0.1:8080 --limit 8192
+
+  scripts/mock-small-ctx-server.py --listen 127.0.0.1:18080 \\
+      --upstream http://127.0.0.1:8080 --limit 2048 --proxy-props
 
 Point SolidCraft's agent base URL at http://127.0.0.1:18080/v1
 """
@@ -49,10 +60,37 @@ def overflow_body(limit: int) -> bytes:
     return json.dumps(payload).encode("utf-8")
 
 
+def no_user_body() -> bytes:
+    payload = {
+        "error": {
+            "message": "No user query found in messages.",
+            "type": "invalid_request_error",
+            "code": "invalid_prompt",
+        }
+    }
+    return json.dumps(payload).encode("utf-8")
+
+
+def has_user_message(body: bytes) -> bool:
+    try:
+        parsed = json.loads(body.decode("utf-8") if body else "{}")
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return False
+    messages = parsed.get("messages")
+    if not isinstance(messages, list):
+        # Some clients put the prompt elsewhere; treat missing messages as no user.
+        return False
+    for message in messages:
+        if isinstance(message, dict) and message.get("role") == "user":
+            return True
+    return False
+
+
 class Handler(BaseHTTPRequestHandler):
     upstream: str = ""
     limit: int = 8192
     bytes_per_token: int = 2
+    proxy_props: bool = False
 
     def log_message(self, fmt: str, *args) -> None:  # quieter default
         sys.stderr.write("%s - %s\n" % (self.address_string(), fmt % args))
@@ -94,6 +132,9 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:  # noqa: N802
         path = urlparse(self.path).path
         if path.endswith("/props") or path == "/props":
+            if self.proxy_props:
+                self._proxy("GET", self.path, None)
+                return
             # Advertise the enforced limit so the client can learn it.
             body = json.dumps({"default_generation_settings": {"n_ctx": self.limit}}).encode("utf-8")
             self._send(200, body)
@@ -104,6 +145,10 @@ class Handler(BaseHTTPRequestHandler):
         body = self._read_body()
         path = urlparse(self.path).path
         if path.endswith("/chat/completions") or path.endswith("/completions") or path.endswith("/messages"):
+            if not has_user_message(body):
+                self.log_message("reject %s no user message", path)
+                self._send(400, no_user_body())
+                return
             tokens = estimate_tokens(body, self.bytes_per_token)
             if tokens > self.limit:
                 self.log_message("reject %s tokens=%s limit=%s", path, tokens, self.limit)
@@ -118,6 +163,11 @@ def main() -> int:
     p.add_argument("--upstream", default="http://127.0.0.1:8080", help="real OpenAI-compatible base (no /v1 required)")
     p.add_argument("--limit", type=int, default=8192, help="hard token limit")
     p.add_argument("--bytes-per-token", type=int, default=2, help="estimate: body_bytes // this")
+    p.add_argument(
+        "--proxy-props",
+        action="store_true",
+        help="forward GET /props to upstream instead of advertising --limit as n_ctx",
+    )
     args = p.parse_args()
     host, _, port_s = args.listen.partition(":")
     port = int(port_s or "18080")
@@ -126,11 +176,13 @@ def main() -> int:
         upstream = args.upstream
         limit = args.limit
         bytes_per_token = args.bytes_per_token
+        proxy_props = args.proxy_props
 
     httpd = ThreadingHTTPServer((host, port), Bound)
     print(
         f"mock-small-ctx listening on http://{host}:{port}/v1  "
-        f"(upstream={args.upstream} limit={args.limit} bytes/token={args.bytes_per_token})",
+        f"(upstream={args.upstream} limit={args.limit} bytes/token={args.bytes_per_token} "
+        f"proxy_props={args.proxy_props})",
         flush=True,
     )
     try:
