@@ -4,7 +4,8 @@
 //! else solidcore runs it.
 //!
 //! Faces taken out or away: [`copy_faces`], [`unstitch`], [`remove_faces`], [`reverse_faces`].
-//! Faces added or grown: [`patch_edges`], [`patch_edges_on_face`], [`extend`], [`blend_between`].
+//! Faces added or grown: [`patch_edges`], [`patch_edges_on_face`], [`extend`],
+//! [`extend_surface`], [`blend_between`].
 //! Bodies joined or reshaped: [`stitch`], [`morph_surface`].
 
 use std::sync::Arc;
@@ -58,6 +59,7 @@ fn held_one(
 /// # Errors
 /// The run was cancelled, or the kernel's refusal (a face out of range, a map it cannot make).
 pub fn morph_surface(target: &Body, base: &Body, base_face: usize, control: &Body, control_face: usize, options: &MorphOptions) -> Result<Body> {
+    let _ = crate::which(solidcraft_kernel_api::OpKind::OffsetFaces);
     if adapter::watch::cancelled() {
         return Err(adapter::watch::cancelled_error("morph"));
     }
@@ -76,7 +78,7 @@ pub fn morph_surface(target: &Body, base: &Body, base_face: usize, control: &Bod
     if let Some(made) = held_as(&bodies, "morph", || Ok(()), ask, |made| adopt::made_of(made, &bodies)) {
         return made;
     }
-    adapter::morph_surface(target, base, base_face, control, control_face, options)
+    crate::held_kernel::reran("morph", || adapter::morph_surface(target, base, base_face, control, control_face, options))
 }
 
 /// A surface filling a closed loop of a body's edges, each picked by a point on it
@@ -85,10 +87,11 @@ pub fn morph_surface(target: &Body, base: &Body, base_face: usize, control: &Bod
 /// # Errors
 /// The kernel's refusal (no loop picked, one it cannot fill).
 pub fn patch_edges(body: &Body, at: &[Vec3]) -> Result<Body> {
+    let _ = crate::which(solidcraft_kernel_api::OpKind::Loft);
     if let Some(made) = held_one(body, "patch", || checks::patch_edges(at), |k, h| k.patch_edges(h, at)) {
         return made;
     }
-    adapter::patch_edges(body, at)
+    crate::held_kernel::reran("patch", || adapter::patch_edges(body, at))
 }
 
 /// One rim of `body` closed on `support`'s face `face`, to `tolerance`
@@ -97,6 +100,7 @@ pub fn patch_edges(body: &Body, at: &[Vec3]) -> Result<Body> {
 /// # Errors
 /// The kernel's refusal (picks or a tolerance out of range, a rim not on the face).
 pub fn patch_edges_on_face(body: &Body, at: &[Vec3], support: &Body, face: usize, tolerance: f64) -> Result<Body> {
+    let _ = crate::which(solidcraft_kernel_api::OpKind::Loft);
     let bodies = [body, support];
     let ask = |k: &dyn HeldKernel, held: &[&dyn HeldBody]| {
         let ids = adopt::face_ids(support, k.backend().0, &[face])?;
@@ -107,7 +111,7 @@ pub fn patch_edges_on_face(body: &Body, at: &[Vec3], support: &Body, face: usize
     if let Some(made) = held_as(&bodies, "supported cap", check, ask, |made| adopt::made_of(made, &bodies)) {
         return made;
     }
-    adapter::patch_edges_on_face(body, at, support, face, tolerance)
+    crate::held_kernel::reran("supported cap", || adapter::patch_edges_on_face(body, at, support, face, tolerance))
 }
 
 /// Faces of a body, picked by points on them, copied out as a surface body ([`adapter::copy_faces`]).
@@ -115,10 +119,11 @@ pub fn patch_edges_on_face(body: &Body, at: &[Vec3], support: &Body, face: usize
 /// # Errors
 /// The kernel's refusal (no faces picked).
 pub fn copy_faces(body: &Body, at: &[Vec3]) -> Result<Body> {
+    let _ = crate::which(solidcraft_kernel_api::OpKind::Loft);
     if let Some(made) = held_one(body, "copy faces", || checks::copy_faces(at), |k, h| k.copy_faces(h, at)) {
         return made;
     }
-    adapter::copy_faces(body, at)
+    crate::held_kernel::reran("copy faces", || adapter::copy_faces(body, at))
 }
 
 /// A body's faces taken apart: each picked face its own surface body, and the faces left, if
@@ -127,6 +132,7 @@ pub fn copy_faces(body: &Body, at: &[Vec3]) -> Result<Body> {
 /// # Errors
 /// The kernel's refusal (a body of one face).
 pub fn unstitch(body: &Body, at: &[Vec3]) -> Result<(Vec<Body>, Option<Body>)> {
+    let _ = crate::which(solidcraft_kernel_api::OpKind::Split);
     let ask = |k: &dyn HeldKernel, held: &[&dyn HeldBody]| k.unstitch(*held.first()?, at);
     let adopt = |(pieces, rest): (Vec<Arc<dyn HeldBody>>, Option<Arc<dyn HeldBody>>)| {
         Ok((adopt::pieces(pieces, body)?, rest.map(|m| adopt::made_from(m, body)).transpose()?))
@@ -134,7 +140,7 @@ pub fn unstitch(body: &Body, at: &[Vec3]) -> Result<(Vec<Body>, Option<Body>)> {
     if let Some(made) = held_as(&[body], "unstitch", || Ok(()), ask, adopt) {
         return made;
     }
-    adapter::unstitch(body, at)
+    crate::held_kernel::reran("unstitch", || adapter::unstitch(body, at))
 }
 
 /// A surface body with the picked faces turned over ([`adapter::reverse_faces`]).
@@ -142,11 +148,12 @@ pub fn unstitch(body: &Body, at: &[Vec3]) -> Result<(Vec<Body>, Option<Body>)> {
 /// # Errors
 /// The kernel's refusal (a solid, whose faces face out).
 pub fn reverse_faces(body: &Body, at: &[Vec3]) -> Result<Body> {
+    let _ = crate::which(solidcraft_kernel_api::OpKind::Loft);
     let check = || checks::reverse_faces(body.is_surface());
     if let Some(made) = held_one(body, "reverse normal", check, |k, h| k.reverse_faces(h, at)) {
         return made;
     }
-    adapter::reverse_faces(body, at)
+    crate::held_kernel::reran("reverse normal", || adapter::reverse_faces(body, at))
 }
 
 /// A body with the faces `faces` (indices in its face order) taken away and the gap left open
@@ -155,11 +162,12 @@ pub fn reverse_faces(body: &Body, at: &[Vec3]) -> Result<Body> {
 /// # Errors
 /// The kernel's refusal (no faces given, or every face).
 pub fn remove_faces(body: &Body, faces: &[usize]) -> Result<Body> {
+    let _ = crate::which(solidcraft_kernel_api::OpKind::OffsetFaces);
     let ask = |k: &dyn HeldKernel, h: &dyn HeldBody| k.remove_faces(h, &adopt::face_ids(body, k.backend().0, faces)?);
     if let Some(made) = held_one(body, "delete face", || checks::remove_faces(faces), ask) {
         return made;
     }
-    adapter::remove_faces(body, faces)
+    crate::held_kernel::reran("delete face", || adapter::remove_faces(body, faces))
 }
 
 /// Surface bodies sewn along edges that coincide within `tol` ([`adapter::stitch`]).
@@ -167,11 +175,12 @@ pub fn remove_faces(body: &Body, faces: &[usize]) -> Result<Body> {
 /// # Errors
 /// The kernel's refusal (no bodies, or ones it cannot sew).
 pub fn stitch(bodies: &[&Body], tol: f64) -> Result<Body> {
+    let _ = crate::which(solidcraft_kernel_api::OpKind::Loft);
     checks::stitch(bodies.len())?;
     if let Some(made) = held_as(bodies, "stitch", || Ok(()), |k, held| k.stitch(held, tol), |made| adopt::made_of(made, bodies)) {
         return made;
     }
-    adapter::stitch(bodies, tol)
+    crate::held_kernel::reran("stitch", || adapter::stitch(bodies, tol))
 }
 
 /// A planar surface's picked straight edges moved outward by `distance` ([`adapter::extend`]).
@@ -179,10 +188,24 @@ pub fn stitch(bodies: &[&Body], tol: f64) -> Result<Body> {
 /// # Errors
 /// The kernel's refusal (a distance not positive, a surface it cannot extend).
 pub fn extend(body: &Body, at: &[Vec3], distance: f64) -> Result<Body> {
+    let _ = crate::which(solidcraft_kernel_api::OpKind::Extrude);
     if let Some(made) = held_one(body, "extend", || checks::extend(distance), |k, h| k.extend_edges(h, at, distance)) {
         return made;
     }
-    adapter::extend(body, at, distance)
+    crate::held_kernel::reran("extend", || adapter::extend(body, at, distance))
+}
+
+/// The boundary edges of `body` picked by points on them, extended as `opts` says
+/// ([`adapter::extend_surface`]). Its results are numbered with the offset family
+/// ([`crate::result_versions::Family::Offset`]): a saved result keeps that family's number in its
+/// tag, so a change to what it makes (one `offset-` file in `result_versions/pending/`) rebuilds
+/// saved Surface Extend and Midsurface features once.
+///
+/// # Errors
+/// The kernel's refusal (no edge at a point, an extension it cannot make).
+pub fn extend_surface(body: &Body, at: &[Vec3], opts: &adapter::ExtendOptions<'_>) -> Result<Body> {
+    crate::result_versions::mark_family(crate::result_versions::Family::Offset);
+    adapter::extend_surface(body, at, opts)
 }
 
 /// A blend surface between edge chains of two bodies, sewn to them when `stitch` says, with the
@@ -203,6 +226,7 @@ pub fn blend_between(
     samples: usize,
     stitch: bool,
 ) -> Result<(Body, f64)> {
+    let _ = crate::which(solidcraft_kernel_api::OpKind::Loft);
     let bodies = [a, b];
     let orders_held = orders.map(|o| u8::try_from(o.order()).unwrap_or(u8::MAX));
     let ask = |k: &dyn HeldKernel, held: &[&dyn HeldBody]| {
@@ -219,12 +243,31 @@ pub fn blend_between(
         // Sewn as solidcore's blend is: the stitch asks the same kernel.
         return Ok((self::stitch(&[a, b, &blend], gap * 1.05 + 1e-9)?, gap));
     }
-    adapter::blend_between(a, picks_a, b, picks_b, orders, crown, align, seam, samples, stitch)
+    crate::held_kernel::reran("blend", || adapter::blend_between(a, picks_a, b, picks_b, orders, crown, align, seam, samples, stitch))
 }
 
 #[cfg(all(test, feature = "backend-loopback"))]
 mod tests {
     use super::*;
+
+    /// A surface operation the loopback fails and solidcore's rerun refuses too (extending a
+    /// body of six faces) is counted as a refusal both make, not as a fallback to solidcore, as
+    /// for the modelling operations.
+    #[cfg(feature = "backend-loopback")]
+    #[test]
+    fn a_surface_operation_solidcore_refuses_too_is_a_refusal_not_a_fallback() {
+        use solidcraft_kernel_api::asked::{counts, fallbacks};
+        use solidcraft_kernel_solidcore::loopback::{LoopbackKernel, NAME, hold};
+        let refused = || counts().into_iter().find(|((op, by), _)| op == "extend" && by == NAME).map_or(0, |(_, c)| c.refused_too);
+        let fell = || fallbacks().into_iter().find(|(what, _)| what == "extend: loopback failed").map_or(0, |(_, n)| n);
+        let solid = hold(crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 20.0, 30.0)).unwrap());
+        let (refused_before, fell_before) = (refused(), fell());
+        crate::held_kernel::with(std::sync::Arc::new(LoopbackKernel), || {
+            assert!(extend(&solid, &[Vec3::new(5.0, 0.0, 30.0)], 1.0).is_err(), "neither makes it");
+        });
+        assert!(refused() > refused_before, "counted as refused by solidcore too");
+        assert_eq!(fell(), fell_before, "and not as a fallback");
+    }
 
     /// With the loopback registered as the kernel the router asks first, the surface operations
     /// on bodies it holds (faces copied out, taken apart, deleted, turned over, an edge extended,
