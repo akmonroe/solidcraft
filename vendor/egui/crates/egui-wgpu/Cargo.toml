@@ -62,6 +62,7 @@ epaint = { workspace = true, default-features = false, features = ["bytemuck"] }
 ahash.workspace = true
 bytemuck.workspace = true
 document-features.workspace = true
+glow.workspace = true
 log.workspace = true
 profiling.workspace = true
 thiserror.workspace = true

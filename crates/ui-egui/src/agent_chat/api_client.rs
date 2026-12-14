@@ -1017,7 +1017,7 @@ impl ApiBackend {
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::from(ctx.wake);
         let tool_cwd = ctx.cwd;
         let tools_tx = ctx.tools;
-        let configured_window = cfg.context_window;
+        let configured_window = super::compact::effective_context_window(cfg.context_window);
         #[cfg(not(target_arch = "wasm32"))]
         std::thread::spawn(move || {
             let mut w = Worker {
@@ -1043,6 +1043,9 @@ impl ApiBackend {
                 estimate: super::compact::EstimateState::from_config(configured_window),
                 last_request_chars: 0,
             };
+            if configured_window != super::compact::DEFAULT_CONTEXT_WINDOW {
+                log::info!("assistant: effective context window={configured_window}");
+            }
             w.run(cmd_rx);
         });
         #[cfg(target_arch = "wasm32")]
@@ -1314,6 +1317,17 @@ impl Worker {
         }
         if after_chars >= before_chars || after_tokens >= before_tokens || attempt >= 3 {
             changed |= super::compact::emergency_shrink(&mut self.history);
+            after_chars = super::compact::request_char_count(&self.note, tools.as_ref(), &self.history);
+            after_tokens = super::compact::estimate_request_tokens(&self.note, tools.as_ref(), &self.history, &self.estimate);
+        }
+        if after_tokens > budget {
+            changed |= super::compact::truncate_latest_user_to_budget(
+                &self.note,
+                tools.as_ref(),
+                &mut self.history,
+                budget,
+                &self.estimate,
+            );
             after_chars = super::compact::request_char_count(&self.note, tools.as_ref(), &self.history);
             after_tokens = super::compact::estimate_request_tokens(&self.note, tools.as_ref(), &self.history, &self.estimate);
         }

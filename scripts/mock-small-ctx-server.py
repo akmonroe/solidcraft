@@ -26,6 +26,10 @@ Usage:
       --upstream http://127.0.0.1:8080 --limit 2048 --proxy-props
 
 Point SolidCraft's agent base URL at http://127.0.0.1:18080/v1
+
+Against a real server without this proxy, force a small effective window with:
+  SOLIDCRAFT_ASSISTANT_CONTEXT_LIMIT=2048
+(or set the agent's Context window field to 2048 in Assistant settings).
 """
 
 from __future__ import annotations

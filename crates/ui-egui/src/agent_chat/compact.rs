@@ -14,10 +14,13 @@ use serde_json::{Value, json};
 
 /// Default context window for local flash-next / gtrpro-style endpoints.
 pub const DEFAULT_CONTEXT_WINDOW: u64 = 131_072;
-/// Fewest tokens we accept as a configured window.
-pub const MIN_CONTEXT_WINDOW: u64 = 4_096;
+/// Fewest tokens we accept as a configured window (2048 so QA can force a small limit
+/// against a real server without building a 131k chat).
+pub const MIN_CONTEXT_WINDOW: u64 = 2_048;
 /// Most tokens we accept as a configured window.
 pub const MAX_CONTEXT_WINDOW: u64 = 1_048_576;
+/// Env var QA uses to force a small effective context window (tokens), e.g. `2048`.
+pub const QA_CONTEXT_LIMIT_ENV: &str = "SOLIDCRAFT_ASSISTANT_CONTEXT_LIMIT";
 /// Tokens reserved for the model's answer (matches Anthropic `max_tokens` in the API client).
 pub const MAX_OUTPUT_TOKENS: u64 = 8_192;
 /// How many newest turns keep full tool results when stubbing older ones.
@@ -32,8 +35,12 @@ pub const MAX_TOOL_RESULT_CHARS: usize = 4_000;
 pub const TOOL_RESULT_KEEP_EACH: usize = 1_500;
 /// Overflow retry budgets as fractions of the overflowing request's estimated tokens (attempt 1, 2, 3).
 pub const OVERFLOW_RETRY_BUDGET_FRACTIONS: [f64; 3] = [0.60, 0.40, 0.25];
+/// Extra margin below the hard context limit for each overflow retry budget (percent).
+pub const RETRY_LIMIT_SAFETY_PERCENT: u64 = 5;
 /// Placeholder left when an older tool-result image is stripped to free context.
 pub const IMAGE_REMOVED_PLACEHOLDER: &str = "[image removed to free context]";
+/// Note prepended when the latest user message is truncated from the front to fit the budget.
+pub const USER_TRUNCATED_PREFIX: &str = "[Earlier part of this message trimmed to fit context]\n";
 /// User message inserted when compaction would otherwise leave no user query.
 pub const SYNTHETIC_USER_AFTER_COMPACT: &str =
     "[Continued after compaction] Please continue the current task with the tool results below.";
@@ -64,11 +71,11 @@ impl Default for EstimateState {
 }
 
 impl EstimateState {
-    /// Seed from the configured preference (0 → default).
+    /// Seed from the configured preference (0 → default), honouring the QA env override.
     pub fn from_config(raw_window: u64) -> Self {
         Self {
             chars_per_token: DEFAULT_CHARS_PER_TOKEN,
-            learned_window: context_window(raw_window),
+            learned_window: effective_context_window(raw_window),
             samples: 0,
         }
     }
@@ -93,14 +100,17 @@ impl EstimateState {
     }
 
     /// Tighten the learned window from an overflow message and/or `/props` n_ctx.
+    /// A QA env override always wins as the ceiling (and floor when set).
     pub fn learn_limit(&mut self, from_error: Option<u64>, from_props: Option<u64>, configured: u64) {
-        let configured = context_window(configured);
+        let configured = effective_context_window(configured);
         let mut best = configured;
         for candidate in [from_error, from_props, Some(self.learned_window)] {
             if let Some(n) = candidate.filter(|n| *n >= MIN_CONTEXT_WINDOW) {
                 best = best.min(context_window(n));
             }
         }
+        // Never raise above a QA force-limit.
+        best = best.min(configured);
         self.learned_window = best;
     }
 
@@ -117,15 +127,21 @@ impl EstimateState {
     }
 
     /// Overflow-retry budget: `fraction` of the overflowing request's estimated tokens,
-    /// capped by the normal window budget so we never aim above what the server accepts.
+    /// capped by the normal window budget and by ~95% of the hard context limit so a retry
+    /// never aims at or above the server's reject threshold.
     pub fn retry_budget(&self, overflowing_tokens: u64, attempt: u32) -> u64 {
         let window = self.prompt_budget(0);
+        let hard_cap = self
+            .learned_window
+            .saturating_mul(100u64.saturating_sub(RETRY_LIMIT_SAFETY_PERCENT))
+            / 100;
+        let cap = window.min(hard_cap).max(1);
         if attempt == 0 || overflowing_tokens == 0 {
-            return window;
+            return cap;
         }
         let idx = (attempt as usize - 1).min(OVERFLOW_RETRY_BUDGET_FRACTIONS.len() - 1);
         let sized = ((overflowing_tokens as f64) * OVERFLOW_RETRY_BUDGET_FRACTIONS[idx]).floor() as u64;
-        sized.min(window).max(256.min(window))
+        sized.min(cap).max(256.min(cap))
     }
 }
 
@@ -135,6 +151,22 @@ pub fn context_window(raw: u64) -> u64 {
         return DEFAULT_CONTEXT_WINDOW;
     }
     raw.clamp(MIN_CONTEXT_WINDOW, MAX_CONTEXT_WINDOW)
+}
+
+/// Effective context window for a session: optional QA env override, else the configured value.
+/// `SOLIDCRAFT_ASSISTANT_CONTEXT_LIMIT=2048` forces a small limit against a real server for QA.
+pub fn effective_context_window(configured: u64) -> u64 {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Ok(raw) = std::env::var(QA_CONTEXT_LIMIT_ENV) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty()
+            && let Ok(n) = trimmed.parse::<u64>()
+            && n > 0
+        {
+            return context_window(n);
+        }
+    }
+    context_window(configured)
 }
 
 /// How many prompt tokens may go out: window − reserved output − 15% safety.
@@ -816,6 +848,63 @@ pub fn hard_truncate_keep_latest(history: &mut Vec<Value>) -> bool {
     *history != before
 }
 
+/// When system + tools + the latest user message alone still exceed `budget`, drop the oldest
+/// characters of that user message (keeping a short note) rather than sending an oversized request.
+pub fn truncate_latest_user_to_budget(
+    system: &str,
+    tools: Option<&Value>,
+    history: &mut [Value],
+    budget: u64,
+    state: &EstimateState,
+) -> bool {
+    if estimate_request_tokens(system, tools, history, state) <= budget {
+        return false;
+    }
+    let Some(idx) = history.iter().rposition(starts_a_turn) else {
+        return false;
+    };
+    let Some(content) = history[idx].get_mut("content") else {
+        return false;
+    };
+    let Some(text) = content.as_str().map(str::to_owned) else {
+        // Non-string user content (e.g. multimodal): leave shape repair to callers.
+        return false;
+    };
+    if text.chars().count() <= 32 {
+        return false;
+    }
+    let mut lo = 0usize;
+    let mut hi = text.chars().count();
+    let mut best = text.clone();
+    let mut changed = false;
+    // Binary search the smallest suffix that fits with the rest of the request.
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2;
+        let suffix: String = text.chars().skip(mid).collect();
+        let candidate = if mid == 0 {
+            text.clone()
+        } else {
+            format!("{USER_TRUNCATED_PREFIX}{suffix}")
+        };
+        history[idx]["content"] = Value::String(candidate.clone());
+        if estimate_request_tokens(system, tools, history, state) <= budget {
+            best = candidate;
+            changed = true;
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    // Final attempt: keep only a short tail if still over.
+    if estimate_request_tokens(system, tools, history, state) > budget {
+        let tail: String = text.chars().rev().take(240).collect::<String>().chars().rev().collect();
+        best = format!("{USER_TRUNCATED_PREFIX}{tail}");
+        changed = true;
+    }
+    history[idx]["content"] = Value::String(best);
+    changed
+}
+
 /// Aggressively shrink for an overflow retry that did not get smaller on its own.
 pub fn force_shrink_for_retry(history: &mut Vec<Value>, max_tool_chars: usize) -> bool {
     let mut changed = false;
@@ -931,6 +1020,10 @@ pub fn compact_to_budget(
     if !under(history) && hard_truncate_keep_latest(history) {
         outcome.changed = true;
         outcome.hard_truncated = true;
+    }
+    if !under(history) && truncate_latest_user_to_budget(system, tools, history, budget, state) {
+        outcome.changed = true;
+        outcome.truncated = true;
     }
     // Always leave a valid OpenAI chat shape (user query + paired tool results).
     if ensure_chat_shape(history) {
@@ -1112,8 +1205,25 @@ mod tests {
         assert_eq!(state.retry_budget(overflowing, 3), ((overflowing as f64) * 0.25).floor() as u64);
         assert!(state.retry_budget(overflowing, 1) > state.retry_budget(overflowing, 2));
         assert!(state.retry_budget(overflowing, 2) > state.retry_budget(overflowing, 3));
-        // Never aim above the window budget.
+        // Never aim above the window budget or the 95% hard-limit cap.
         assert!(state.retry_budget(full.saturating_mul(4), 1) <= full);
+        let small = EstimateState::from_config(2_048);
+        let hard = small.learned_window.saturating_mul(95) / 100;
+        assert!(small.retry_budget(8_000, 3) <= hard, "retry stays under 95% of limit");
+        assert!(small.retry_budget(8_000, 3) < 2_048);
+    }
+
+    #[test]
+    fn truncate_latest_user_brings_oversized_user_under_budget() {
+        let state = EstimateState::from_config(2_048);
+        let budget = state.prompt_budget(0);
+        let huge = "word ".repeat(20_000);
+        let mut history = vec![json!({"role": "user", "content": huge})];
+        assert!(estimate_request_tokens("sys", None, &history, &state) > budget);
+        assert!(truncate_latest_user_to_budget("sys", None, &mut history, budget, &state));
+        assert!(estimate_request_tokens("sys", None, &history, &state) <= budget);
+        let body = history[0]["content"].as_str().unwrap();
+        assert!(body.contains("trimmed to fit context") || body.chars().count() < 20_000);
     }
 
     #[test]

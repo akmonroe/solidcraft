@@ -44,6 +44,11 @@ pub struct Painter {
     depth_texture_view: ViewportIdMap<wgpu::TextureView>,
     msaa_texture_view: ViewportIdMap<wgpu::TextureView>,
     surfaces: ViewportIdMap<SurfaceState>,
+
+    /// SolidCraft: last time a frame was presented successfully (for the GLES present watchdog).
+    last_present_ok: Option<web_time::Instant>,
+    /// SolidCraft: consecutive paints that failed to present while the window was shown.
+    consecutive_present_misses: u32,
 }
 
 impl Painter {
@@ -80,6 +85,9 @@ impl Painter {
             depth_texture_view: Default::default(),
             surfaces: Default::default(),
             msaa_texture_view: Default::default(),
+
+            last_present_ok: None,
+            consecutive_present_misses: 0,
         }
     }
 
@@ -165,6 +173,59 @@ impl Painter {
             surface_state.needs_recreate = true;
         }
         self.context.request_repaint_of(viewport_id);
+    }
+
+    /// SolidCraft: no successful present for this long while painting → recreate the surface.
+    const PRESENT_WATCHDOG: web_time::Duration = web_time::Duration::from_secs(2);
+
+    /// SolidCraft: after present, drain GLES errors and check the default framebuffer.
+    /// Returns true when the surface/context should be recreated (0x506 / incomplete FBO /
+    /// lock failure). Non-GLES backends return false.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn gles_fault_after_present(device: &wgpu::Device) -> bool {
+        use glow::HasContext as _;
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // SAFETY: we only read GL error state / framebuffer status and do not destroy the
+            // device; the guard is dropped before any further wgpu use of this device.
+            let Some(hal) = (unsafe { device.as_hal::<wgpu::hal::api::Gles>() }) else {
+                return false;
+            };
+            let gl = hal.context().lock();
+            let mut bad = false;
+            // Drain the error queue (SwiftShader logs 0x506 = INVALID_FRAMEBUFFER_OPERATION).
+            loop {
+                // SAFETY: get_error is a read-only GL query on the current context.
+                let err = unsafe { gl.get_error() };
+                if err == glow::NO_ERROR {
+                    break;
+                }
+                log::error!("egui-wgpu: GL error 0x{err:X} after present");
+                if err == glow::INVALID_FRAMEBUFFER_OPERATION {
+                    bad = true;
+                }
+            }
+            // SAFETY: check_framebuffer_status on the default framebuffer.
+            let status = unsafe { gl.check_framebuffer_status(glow::FRAMEBUFFER) };
+            if status != glow::FRAMEBUFFER_COMPLETE && status != 0 {
+                log::error!("egui-wgpu: framebuffer incomplete after present (status=0x{status:X})");
+                bad = true;
+            }
+            bad
+        }));
+        match result {
+            Ok(bad) => bad,
+            Err(_) => {
+                log::error!(
+                    "egui-wgpu: GLES context lock panicked while checking GL errors after present"
+                );
+                true
+            }
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn gles_fault_after_present(_device: &wgpu::Device) -> bool {
+        false
     }
 
     /// Drop the existing [`wgpu::Surface`] for `viewport_id` and create a fresh one for the
@@ -553,6 +614,9 @@ impl Painter {
                     "egui-wgpu: paint panicked (often GLES adapter-context lock); skipping frame and recreating surface for {viewport_id:?}"
                 );
                 self.request_surface_recreate(viewport_id);
+                // Keep the watchdog armed: treat the panic as a missed present.
+                self.consecutive_present_misses =
+                    self.consecutive_present_misses.saturating_add(1);
                 0.0
             }
         }
@@ -593,6 +657,21 @@ impl Painter {
 
         let capture = !capture_data.is_empty();
         let mut vsync_sec = 0.0;
+
+        // SolidCraft: present watchdog — frames stopped presenting while we keep painting
+        // (black screen with GL 0x506 and no panic). Recreate after ~2s.
+        if let Some(last) = self.last_present_ok
+            && last.elapsed() >= Self::PRESENT_WATCHDOG
+        {
+            log::error!(
+                "egui-wgpu: present watchdog — no successful present for {:?}; recreating surface for {viewport_id:?}",
+                last.elapsed()
+            );
+            self.request_surface_recreate(viewport_id);
+            // Reset so we don't spam recreate every frame while recovery is in flight.
+            self.last_present_ok = Some(web_time::Instant::now());
+            self.consecutive_present_misses = 0;
+        }
 
         // If the previous frame produced `CurrentSurfaceTexture::Lost`, the action match
         // below set `needs_recreate`. Recreate the surface now, before re-borrowing
@@ -671,6 +750,9 @@ impl Painter {
                     }
                     SurfaceErrorAction::SkipFrame => {}
                 }
+                // SolidCraft: count missed presents for the watchdog.
+                self.consecutive_present_misses =
+                    self.consecutive_present_misses.saturating_add(1);
                 if !capture {
                     return vsync_sec;
                 }
@@ -897,6 +979,29 @@ impl Painter {
             let start = web_time::Instant::now();
             render_state.queue.present(output_frame);
             vsync_sec += start.elapsed().as_secs_f32();
+
+            // SolidCraft: detect GLES 0x506 / incomplete framebuffer after present — the
+            // prior catch_unwind only covers panics; SwiftShader can soft-fail into a black
+            // screen while still accepting presents.
+            let device = render_state.device.clone();
+            let gl_fault = Self::gles_fault_after_present(&device);
+            if gl_fault {
+                log::error!(
+                    "egui-wgpu: GLES fault after present; recreating surface for {viewport_id:?}"
+                );
+                self.consecutive_present_misses =
+                    self.consecutive_present_misses.saturating_add(1);
+                // Field-level mutate: `request_surface_recreate` would reborrow `self` while
+                // `render_state` is still live (same pattern as SurfaceErrorAction::RecreateSurface).
+                surface_state.needs_recreate = true;
+                self.context.request_repaint_of(viewport_id);
+            } else {
+                self.last_present_ok = Some(web_time::Instant::now());
+                self.consecutive_present_misses = 0;
+            }
+        } else {
+            self.consecutive_present_misses =
+                self.consecutive_present_misses.saturating_add(1);
         }
 
         vsync_sec
