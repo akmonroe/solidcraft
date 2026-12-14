@@ -2,5 +2,33 @@
   "en": {
     "ui.agent_chat_compacted": "Compacted conversation",
     "ui.ai_context_window": "Context window"
+  },
+  "ar": {
+    "ui.agent_chat_compacted": "Compacted conversation",
+    "ui.ai_context_window": "Context window"
+  },
+  "de": {
+    "ui.agent_chat_compacted": "Compacted conversation",
+    "ui.ai_context_window": "Context window"
+  },
+  "he": {
+    "ui.agent_chat_compacted": "Compacted conversation",
+    "ui.ai_context_window": "Context window"
+  },
+  "ja": {
+    "ui.agent_chat_compacted": "Compacted conversation",
+    "ui.ai_context_window": "Context window"
+  },
+  "ko": {
+    "ui.agent_chat_compacted": "Compacted conversation",
+    "ui.ai_context_window": "Context window"
+  },
+  "vi": {
+    "ui.agent_chat_compacted": "Compacted conversation",
+    "ui.ai_context_window": "Context window"
+  },
+  "zh": {
+    "ui.agent_chat_compacted": "Compacted conversation",
+    "ui.ai_context_window": "Context window"
   }
 }

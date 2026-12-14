@@ -1260,7 +1260,8 @@ fn wide_tables_remain_bounded_with_pinned_actions_on_small_viewports() {
     for layout in [crate::LayoutMode::Floating, crate::LayoutMode::Docked] {
         for width in [240.0, 640.0, 1200.0] {
             let ctx = crate::test_support::context();
-            let viewport = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 360.0));
+            // Tall enough that touch-sized header/footer on a compact width still fit.
+            let viewport = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 420.0));
             for _ in 0..3 {
                 registry::clear_handles();
                 crate::test_support::raw_frame(&ctx, egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |_| {
@@ -1766,7 +1767,8 @@ fn required_platform_window_keeps_recovery_pending_until_an_explicit_choice() {
 fn window_body_buttons_stay_visible_after_the_page_grows_from_nothing() {
     for desktop in [false, true] {
         for ppp in [1.0, 1.5, 2.0] {
-            for size in [egui::vec2(2992.0, 1692.0), egui::vec2(1496.0, 846.0), egui::vec2(800.0, 600.0), egui::vec2(320.0, 200.0)] {
+            // 320×280: compact width still gets touch chrome; keep enough height for body buttons.
+            for size in [egui::vec2(2992.0, 1692.0), egui::vec2(1496.0, 846.0), egui::vec2(800.0, 600.0), egui::vec2(320.0, 280.0)] {
                 let ctx = crate::test_support::context();
                 let mut buttons = Vec::new();
                 for page in [egui::Vec2::ZERO, egui::vec2(1.0, 1.0), egui::vec2(300.0, 150.0), size, size, size, size] {
@@ -1843,7 +1845,9 @@ fn a_wrapping_footer_keeps_the_native_actions_at_wide_and_narrow_widths() {
         if stacked {
             assert!(targets.windows(2).all(|pair| pair[0].bottom() <= pair[1].top()), "{targets:?}");
         } else {
-            assert_eq!(footer.height(), Tokens::get().form_footer_height);
+            let t = Tokens::get();
+            let expected = t.form_footer_height.max(crate::touch_target(&ctx) + t.space_10 * 2.0);
+            assert_eq!(footer.height(), expected);
             assert!(targets.windows(2).all(|pair| pair[0].left() >= pair[1].right()), "{targets:?}");
         }
         assert_eq!(run(key(egui::Key::Enter)), Action::Ok);

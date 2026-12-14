@@ -2,5 +2,33 @@
   "en": {
     "ui.ai_stream_idle": "the endpoint stopped sending data for 30 seconds",
     "ui.ai_stream_no_first_token": "no response from the endpoint within 60 seconds"
+  },
+  "ar": {
+    "ui.ai_stream_idle": "the endpoint stopped sending data for 30 seconds",
+    "ui.ai_stream_no_first_token": "no response from the endpoint within 60 seconds"
+  },
+  "de": {
+    "ui.ai_stream_idle": "the endpoint stopped sending data for 30 seconds",
+    "ui.ai_stream_no_first_token": "no response from the endpoint within 60 seconds"
+  },
+  "he": {
+    "ui.ai_stream_idle": "the endpoint stopped sending data for 30 seconds",
+    "ui.ai_stream_no_first_token": "no response from the endpoint within 60 seconds"
+  },
+  "ja": {
+    "ui.ai_stream_idle": "the endpoint stopped sending data for 30 seconds",
+    "ui.ai_stream_no_first_token": "no response from the endpoint within 60 seconds"
+  },
+  "ko": {
+    "ui.ai_stream_idle": "the endpoint stopped sending data for 30 seconds",
+    "ui.ai_stream_no_first_token": "no response from the endpoint within 60 seconds"
+  },
+  "vi": {
+    "ui.ai_stream_idle": "the endpoint stopped sending data for 30 seconds",
+    "ui.ai_stream_no_first_token": "no response from the endpoint within 60 seconds"
+  },
+  "zh": {
+    "ui.ai_stream_idle": "the endpoint stopped sending data for 30 seconds",
+    "ui.ai_stream_no_first_token": "no response from the endpoint within 60 seconds"
   }
 }

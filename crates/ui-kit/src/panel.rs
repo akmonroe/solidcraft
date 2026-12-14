@@ -774,15 +774,11 @@ impl<'a> Panel<'a> {
         self
     }
 
-    /// The lowest the card's outer edge may reach below `top`: the viewport's bottom, or for a
-    /// bottom sheet its whole height below `top`, so content that grew has room until the sheet
-    /// rises next frame.
-    fn bottom_limit(&self, top: f32, gap: f32) -> f32 {
-        let bottom = self.viewport.bottom() - gap;
-        match self.sheet {
-            Some(max) => top + max.min((bottom - self.viewport.top()).max(0.0)),
-            None => bottom,
-        }
+    /// The lowest the card's outer edge may reach below `top`: the viewport's bottom. A bottom
+    /// sheet pins there so touch-taller chrome grows the card upward instead of past the bar;
+    /// preferred sheet height still comes from [`Self::bottom_sheet`] via [`sheet_height`].
+    fn bottom_limit(&self, _top: f32, gap: f32) -> f32 {
+        self.viewport.bottom() - gap
     }
 
     /// The edges the card meets the window or a docked surface at (a dialog in the left column):
@@ -888,7 +884,13 @@ impl<'a> Panel<'a> {
         let y = match self.sheet {
             Some(max) => {
                 let bottom = viewport.bottom() - gap;
-                let height = sheet_height(ctx, self.id).unwrap_or(max).min(max);
+                let room = (bottom - viewport.top()).max(0.0);
+                // First frame prefers `max` so the model stays in view; once measured, allow the
+                // card to grow past that for touch-sized header/footer, still within the viewport.
+                let height = match sheet_height(ctx, self.id) {
+                    Some(measured) => measured.min(room),
+                    None => max.min(room),
+                };
                 (bottom - height).clamp(viewport.top(), bottom.max(viewport.top()))
             }
             None => self.anchor.y.clamp(viewport.top(), (viewport.bottom() - chrome).max(viewport.top())),

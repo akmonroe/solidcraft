@@ -1214,11 +1214,12 @@ impl AdmittedActionSink<'_, '_, '_> {
             };
         }
         // Phone / compact shows no docked panels: the host environment is never prepared.
-        // Preference Cancel still needs to replace the catalogue without host admission.
+        // Preference Cancel still needs a catalogue-only Replace; other structural commands
+        // (panel.open, …) keep requiring a captured placement.
         let reference = match self.host.as_ref() {
             Some(host) => match host.command_reference(self.live.runtime) {
                 Ok(reference) => reference,
-                Err(reason) if host_environment_unprepared(&reason) => {
+                Err(reason) if host_environment_unprepared(&reason) && matches!(action, LayoutAction::Replace { .. }) => {
                     return match context {
                         Some(context) => self.live.project_in_context(action, context),
                         None => self.live.project(action),
@@ -1263,7 +1264,8 @@ impl AdmittedActionSink<'_, '_, '_> {
                 None => self.live.dispatch(action),
             };
         }
-        if self.host.as_ref().is_some_and(|host| host.command_reference(self.live.runtime).is_err_and(|reason| host_environment_unprepared(&reason)))
+        if matches!(action, LayoutAction::Replace { .. })
+            && self.host.as_ref().is_some_and(|host| host.command_reference(self.live.runtime).is_err_and(|reason| host_environment_unprepared(&reason)))
         {
             return match context {
                 Some(context) => self.live.dispatch_in_context(action, context),
