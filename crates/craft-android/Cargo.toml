@@ -1,0 +1,23 @@
+[package]
+name = "craft-android"
+description = "Shared Android host for Craft apps: IME, SAF, FGS state, assistant HTTP (docs/android.md)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[features]
+default = ["agent"]
+# Assistant HTTPS + file-backed secrets (no SolidCraft UI types).
+agent = []
+
+[lints]
+workspace = true
+
+[dependencies]
+egui = { workspace = true }
+log = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+ureq = { version = "3.4", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }

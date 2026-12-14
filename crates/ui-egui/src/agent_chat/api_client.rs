@@ -1017,6 +1017,7 @@ impl ApiBackend {
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::from(ctx.wake);
         let tool_cwd = ctx.cwd;
         let tools_tx = ctx.tools;
+        let configured_window = super::compact::effective_context_window(cfg.context_window);
         #[cfg(not(target_arch = "wasm32"))]
         std::thread::spawn(move || {
             let mut w = Worker {
@@ -1039,8 +1040,12 @@ impl ApiBackend {
                 no_stream_options: Default::default(),
                 no_cache_control: Default::default(),
                 service_tier: ServiceTier::Default,
-                last_prompt_tokens: None,
+                estimate: super::compact::EstimateState::from_config(configured_window),
+                last_request_chars: 0,
             };
+            if configured_window != super::compact::DEFAULT_CONTEXT_WINDOW {
+                log::info!("assistant: effective context window={configured_window}");
+            }
             w.run(cmd_rx);
         });
         #[cfg(target_arch = "wasm32")]
@@ -1067,7 +1072,8 @@ impl ApiBackend {
                     no_stream_options: Default::default(),
                     no_cache_control: Default::default(),
                     service_tier: ServiceTier::Default,
-                    last_prompt_tokens: None,
+                    estimate: super::compact::EstimateState::from_config(configured_window),
+                    last_request_chars: 0,
                 };
                 w.run_async(cmd_rx).await;
             });
@@ -1198,8 +1204,10 @@ struct Worker {
     /// Set once an endpoint refused `cache_control`: later requests omit it.
     no_cache_control: std::cell::Cell<bool>,
     service_tier: ServiceTier,
-    /// Last successful response's `prompt_tokens`, when the server reported usage.
-    last_prompt_tokens: Option<u64>,
+    /// Calibrated token estimate and learned context limit.
+    estimate: super::compact::EstimateState,
+    /// Character count of the last outbound request (for calibration).
+    last_request_chars: usize,
 }
 
 impl Worker {
@@ -1208,42 +1216,204 @@ impl Worker {
         (self.wake)();
     }
 
-    fn prompt_budget(&self) -> u64 {
-        let window = super::compact::context_window(self.cfg.context_window);
-        super::compact::token_budget(window, super::compact::MAX_OUTPUT_TOKENS)
+    fn tools_value(&self) -> Option<Value> {
+        (!self.tools.is_empty()).then(|| Value::Array(self.tools.clone()))
     }
 
-    /// Shrink history so the next request stays under the context budget. `force` is for a
-    /// server `context_length_exceeded` retry: always drop or fold older turns once.
-    fn compact_before_request(&mut self, aggressive: bool, force: bool) -> bool {
-        let budget = self.prompt_budget();
+    /// Shrink history so the next request stays under the context budget.
+    /// `overflow_attempt` 0 = normal; 1..=3 = window-budget fractions with a forced shrink.
+    /// Overflow *retries* after a server rejection use [`Self::compact_for_overflow_retry`] instead
+    /// (fractions of the overflowing request size, plus image stubbing).
+    fn compact_before_request(&mut self, aggressive: bool, overflow_attempt: u32) -> bool {
+        let tools = self.tools_value();
+        let budget = self.estimate.prompt_budget(overflow_attempt);
         let outcome = super::compact::compact_to_budget(
             &self.note,
+            tools.as_ref(),
             &mut self.history,
             budget,
-            self.last_prompt_tokens,
+            &self.estimate,
             aggressive,
-            force,
+            overflow_attempt > 0,
         );
-        if outcome.changed {
-            self.last_prompt_tokens = None;
-            if self.cfg.protocol == Protocol::Anthropic {
-                drop_thinking(&mut self.history);
-            }
+        let mut changed = outcome.changed;
+        if overflow_attempt > 0 {
+            // Escalating hard shrink so each retry body targets a smaller tool payload.
+            let max_tool = match overflow_attempt {
+                1 => 1_200,
+                2 => 400,
+                _ => 120,
+            };
+            changed |= super::compact::force_shrink_for_retry(&mut self.history, max_tool);
         }
-        outcome.changed
+        if super::compact::ensure_chat_shape(&mut self.history) {
+            changed = true;
+        }
+        if changed && self.cfg.protocol == Protocol::Anthropic {
+            drop_thinking(&mut self.history);
+        }
+        changed
+    }
+
+    /// Emit the visible compaction note as a transcript banner (not folded thought text).
+    fn emit_compacted_note(&self) {
+        self.emit(Event::Notice {
+            text: tr!("ui.agent_chat_compacted").to_owned(),
+            error: false,
+        });
+    }
+
+    /// Overflow / invalid_prompt repair: compact at this attempt, force a smaller body, show the note.
+    /// Retry budgets are fractions of the *overflowing request's* estimated tokens (60%/40%/25%),
+    /// not of the window budget alone.
+    fn compact_for_overflow_retry(&mut self, attempt: u32) -> bool {
+        let tools = self.tools_value();
+        let before_chars = self.last_request_chars.max(super::compact::request_char_count(
+            &self.note,
+            tools.as_ref(),
+            &self.history,
+        ));
+        let before_tokens = super::compact::estimate_request_tokens(&self.note, tools.as_ref(), &self.history, &self.estimate);
+        let budget = self.estimate.retry_budget(before_tokens, attempt);
+        // Strip images in older tool results first — they dominate vision-token estimates.
+        let mut changed = super::compact::stub_old_tool_images(&mut self.history, if attempt >= 2 { 0 } else { 1 });
+        let outcome = super::compact::compact_to_budget(
+            &self.note,
+            tools.as_ref(),
+            &mut self.history,
+            budget,
+            &self.estimate,
+            true,
+            true,
+        );
+        changed |= outcome.changed;
+        if attempt > 0 {
+            let max_tool = match attempt {
+                1 => 1_200,
+                2 => 400,
+                _ => 120,
+            };
+            changed |= super::compact::force_shrink_for_retry(&mut self.history, max_tool);
+        }
+        if super::compact::ensure_chat_shape(&mut self.history) {
+            changed = true;
+        }
+        if changed && self.cfg.protocol == Protocol::Anthropic {
+            drop_thinking(&mut self.history);
+        }
+        let mut after_chars = super::compact::request_char_count(&self.note, tools.as_ref(), &self.history);
+        let mut after_tokens = super::compact::estimate_request_tokens(&self.note, tools.as_ref(), &self.history, &self.estimate);
+        // Each retry must be measurably smaller than the overflowing request.
+        if after_chars >= before_chars || after_tokens >= before_tokens {
+            let max_tool = match attempt {
+                1 => 600,
+                2 => 200,
+                _ => 80,
+            };
+            changed |= super::compact::stub_old_tool_images(&mut self.history, 0);
+            changed |= super::compact::force_shrink_for_retry(&mut self.history, max_tool);
+            after_chars = super::compact::request_char_count(&self.note, tools.as_ref(), &self.history);
+            after_tokens = super::compact::estimate_request_tokens(&self.note, tools.as_ref(), &self.history, &self.estimate);
+        }
+        if after_chars >= before_chars || after_tokens >= before_tokens || attempt >= 3 {
+            changed |= super::compact::emergency_shrink(&mut self.history);
+            after_chars = super::compact::request_char_count(&self.note, tools.as_ref(), &self.history);
+            after_tokens = super::compact::estimate_request_tokens(&self.note, tools.as_ref(), &self.history, &self.estimate);
+        }
+        // At system+latest-user minimum, drop the synthetic Continued note before the final size check.
+        if super::compact::drop_synthetic_continued_if_minimum(&mut self.history) {
+            changed = true;
+            after_chars = super::compact::request_char_count(&self.note, tools.as_ref(), &self.history);
+            after_tokens = super::compact::estimate_request_tokens(&self.note, tools.as_ref(), &self.history, &self.estimate);
+        }
+        if after_tokens > budget {
+            changed |= super::compact::truncate_latest_user_to_budget(
+                &self.note,
+                tools.as_ref(),
+                &mut self.history,
+                budget,
+                &self.estimate,
+            );
+            after_chars = super::compact::request_char_count(&self.note, tools.as_ref(), &self.history);
+            after_tokens = super::compact::estimate_request_tokens(&self.note, tools.as_ref(), &self.history, &self.estimate);
+        }
+        let _ = super::compact::ensure_chat_shape(&mut self.history);
+        if super::compact::drop_synthetic_continued_if_minimum(&mut self.history) {
+            changed = true;
+        }
+        log::info!(
+            "assistant: overflow retry {attempt}: chars {before_chars} → {after_chars}, tokens ~{before_tokens} → ~{after_tokens} (budget={budget}, changed={changed}, has_user={})",
+            super::compact::has_user_query(&self.history)
+        );
+        self.emit_compacted_note();
+        self.record_request_size();
+        changed || after_chars < before_chars || after_tokens < before_tokens
     }
 
     fn remember_usage(&mut self, usage: Option<Usage>) {
         if let Some(usage) = usage {
             if let Some(tokens) = usage.input_tokens {
-                self.last_prompt_tokens = Some(tokens);
+                self.estimate.calibrate(self.last_request_chars, tokens);
             }
             if let Some(window) = usage.context_window.filter(|w| *w > 0) {
-                self.cfg.context_window = super::compact::context_window(window);
+                self.estimate.learn_limit(None, Some(window), self.cfg.context_window);
+                self.cfg.context_window = self.estimate.learned_window;
             }
             self.emit(Event::Usage(usage));
         }
+    }
+
+    /// Query llama.cpp-style `GET /props` once and tighten the learned context limit.
+    fn learn_props_limit(&mut self) {
+        let url = super::compact::props_url(&self.cfg.base_url);
+        let req = HttpRequest {
+            method: "GET",
+            url,
+            headers: Vec::new(),
+            body: None,
+            timeout_s: 5.min(self.limit_s()),
+        };
+        let Ok((status, bytes)) = (self.cfg.http)(&req) else {
+            return;
+        };
+        if status != 200 {
+            return;
+        }
+        let Ok(body) = serde_json::from_slice::<Value>(&bytes) else {
+            return;
+        };
+        if let Some(n_ctx) = super::compact::n_ctx_from_props(&body) {
+            self.estimate.learn_limit(None, Some(n_ctx), self.cfg.context_window);
+            self.cfg.context_window = self.estimate.learned_window;
+            log::info!("assistant: learned n_ctx={n_ctx} from /props (window={})", self.estimate.learned_window);
+        }
+    }
+
+    fn record_request_size(&mut self) {
+        let tools = self.tools_value();
+        self.last_request_chars = super::compact::request_char_count(&self.note, tools.as_ref(), &self.history);
+    }
+
+    /// Compact (if needed), emit the visible note, then record the size of the next request.
+    fn prepare_request(&mut self, aggressive: bool, overflow_attempt: u32) -> bool {
+        let mut changed = self.compact_before_request(aggressive, overflow_attempt);
+        // Repair shape even when already under budget (e.g. after a bad earlier trim).
+        if super::compact::ensure_chat_shape(&mut self.history) {
+            changed = true;
+        }
+        if changed {
+            self.emit_compacted_note();
+        }
+        self.record_request_size();
+        changed
+    }
+
+    fn emit_context_exhausted(&self, error: &str) {
+        let hint = tr!("ui.agent_chat_context_full_new_chat");
+        self.emit(Event::OfferNewChat {
+            message: format!("{error}\n{hint}"),
+        });
+        self.emit(Event::TurnEnded { reason: "error".into() });
     }
 
     fn run(&mut self, cmds: Receiver<Cmd>) {
@@ -1259,6 +1429,7 @@ impl Worker {
         if self.tools_tx.is_some() {
             self.load_curated_tools();
         }
+        self.learn_props_limit();
         self.emit(Event::ToolsAvailable(!self.tools.is_empty()));
         // PDFs go as documents, which the model reads with their drawings.
         self.emit(Event::Documents(true));
@@ -1305,8 +1476,8 @@ impl Worker {
                 Cmd::SetInstructions(text) => self.note = super::acp::system_note(&text),
                 Cmd::NewChat => {
                     self.history.clear();
-                    self.last_prompt_tokens = None;
-                    // A new conversation gets a fresh Go session ID for routing and caching.
+                    self.last_request_chars = 0;
+                    // Keep the calibrated ratio and learned window; only clear the conversation.
                     self.session_id = new_session_id();
                     self.gemini_sigs.borrow_mut().clear();
                     self.cancel.store(false, Ordering::Relaxed);
@@ -1332,6 +1503,7 @@ impl Worker {
         if self.tools_tx.is_some() {
             self.load_curated_tools();
         }
+        self.learn_props_limit();
         self.emit(Event::ToolsAvailable(!self.tools.is_empty()));
         self.emit(Event::Documents(true));
         self.emit(Event::Ready { agent: format!("{} · {}", self.cfg.name, self.cfg.model), images: true });
@@ -1361,7 +1533,7 @@ impl Worker {
                 Ok(Cmd::SetInstructions(text)) => self.note = super::acp::system_note(&text),
                 Ok(Cmd::NewChat) => {
                     self.history.clear();
-                    self.last_prompt_tokens = None;
+                    self.last_request_chars = 0;
                     self.session_id = new_session_id();
                     self.gemini_sigs.borrow_mut().clear();
                     self.cancel.store(false, Ordering::Relaxed);
@@ -1387,9 +1559,6 @@ impl Worker {
         if (dropped || trimmed) && self.cfg.protocol == Protocol::Anthropic {
             drop_thinking(&mut self.history);
         }
-        if self.compact_before_request(false, false) {
-            self.emit(Event::Text { thought: true, text: tr!("ui.agent_chat_compacted").to_owned() });
-        }
         let media = media_bytes(&self.history);
         if media > MAX_REQUEST_MEDIA {
             self.history.pop();
@@ -1401,8 +1570,10 @@ impl Worker {
         }
         let carries_media = self.history.last().is_some_and(|m| media_bytes(std::slice::from_ref(m)) > 0);
         let mut first = true;
-        let mut context_retried = false;
+        let mut context_retries = 0u32;
         loop {
+            // Budget check before every model request in the tool loop.
+            self.prepare_request(false, 0);
             let sound = self.history.len();
             if self.cancel.load(Ordering::Relaxed) {
                 self.emit(Event::TurnEnded { reason: "cancelled".into() });
@@ -1421,13 +1592,27 @@ impl Worker {
                     return;
                 }
                 Err(e) if context_full(&e) => {
-                    if context_retried || !self.compact_before_request(true, true) {
-                        self.emit(Event::Error(format!("{e}\n{}", tr!("ui.agent_chat_context_full_new_chat"))));
-                        self.emit(Event::TurnEnded { reason: "error".into() });
+                    if let Some(n) = super::compact::parse_overflow_limit(&e) {
+                        self.estimate.learn_limit(Some(n), None, self.cfg.context_window);
+                        self.cfg.context_window = self.estimate.learned_window;
+                    }
+                    context_retries = context_retries.saturating_add(1);
+                    if context_retries > 3 {
+                        self.emit_context_exhausted(&e);
                         return;
                     }
-                    context_retried = true;
-                    self.emit(Event::Text { thought: true, text: tr!("ui.agent_chat_compacted").to_owned() });
+                    let _ = self.compact_for_overflow_retry(context_retries);
+                    continue;
+                }
+                Err(e) if invalid_prompt_after_compact(&e) => {
+                    log::error!("assistant: invalid_prompt after compaction (treating as compaction bug): {e}");
+                    context_retries = context_retries.saturating_add(1);
+                    if context_retries > 3 {
+                        self.emit_context_exhausted(&e);
+                        return;
+                    }
+                    let _ = super::compact::ensure_chat_shape(&mut self.history);
+                    let _ = self.compact_for_overflow_retry(context_retries);
                     continue;
                 }
                 Err(e) if first && carries_media => {
@@ -1443,6 +1628,7 @@ impl Worker {
                 }
             };
             first = false;
+            context_retries = 0;
             if !reply.streamed {
                 for (thought, text) in reply.text {
                     self.emit(Event::Text { thought, text });
@@ -2021,9 +2207,6 @@ impl Worker {
         if (dropped || trimmed) && self.cfg.protocol == Protocol::Anthropic {
             drop_thinking(&mut self.history);
         }
-        if self.compact_before_request(false, false) {
-            self.emit(Event::Text { thought: true, text: tr!("ui.agent_chat_compacted").to_owned() });
-        }
         // What is left over the limit is this message's own: it isn't sent, and nothing of it is
         // dropped without the user knowing.
         let media = media_bytes(&self.history);
@@ -2037,9 +2220,11 @@ impl Worker {
         }
         let carries_media = self.history.last().is_some_and(|m| media_bytes(std::slice::from_ref(m)) > 0);
         let mut first = true;
-        let mut context_retried = false;
+        let mut context_retries = 0u32;
         // No cap on requests: Stop sets `cancel`, checked at the top of every round.
         loop {
+            // Budget check before every model request in the tool loop (not only per user turn).
+            self.prepare_request(false, 0);
             // The history as of here is complete (every tool call answered): a cancelled request
             // goes back to it, so no half-finished round is left to confuse the next message.
             let sound = self.history.len();
@@ -2059,15 +2244,30 @@ impl Worker {
                     self.emit(Event::TurnEnded { reason: "cancelled".into() });
                     return;
                 }
-                // Context overflow (#21294 / flash-next): compact aggressively and retry once.
+                // Context overflow: learn the limit, compact to 60%/40%/25%, retry up to 3 times.
                 Err(e) if context_full(&e) => {
-                    if context_retried || !self.compact_before_request(true, true) {
-                        self.emit(Event::Error(format!("{e}\n{}", tr!("ui.agent_chat_context_full_new_chat"))));
-                        self.emit(Event::TurnEnded { reason: "error".into() });
+                    if let Some(n) = super::compact::parse_overflow_limit(&e) {
+                        self.estimate.learn_limit(Some(n), None, self.cfg.context_window);
+                        self.cfg.context_window = self.estimate.learned_window;
+                    }
+                    context_retries = context_retries.saturating_add(1);
+                    if context_retries > 3 {
+                        self.emit_context_exhausted(&e);
                         return;
                     }
-                    context_retried = true;
-                    self.emit(Event::Text { thought: true, text: tr!("ui.agent_chat_compacted").to_owned() });
+                    let _ = self.compact_for_overflow_retry(context_retries);
+                    continue;
+                }
+                // Compaction left no user message (or similar): repair and retry, do not dead-end.
+                Err(e) if invalid_prompt_after_compact(&e) => {
+                    log::error!("assistant: invalid_prompt after compaction (treating as compaction bug): {e}");
+                    context_retries = context_retries.saturating_add(1);
+                    if context_retries > 3 {
+                        self.emit_context_exhausted(&e);
+                        return;
+                    }
+                    let _ = super::compact::ensure_chat_shape(&mut self.history);
+                    let _ = self.compact_for_overflow_retry(context_retries);
                     continue;
                 }
                 // Refused before any reply: a message with pictures or PDFs is taken back out, so
@@ -2086,6 +2286,7 @@ impl Worker {
                 }
             };
             first = false;
+            context_retries = 0;
             if !reply.streamed {
                 for (thought, text) in reply.text {
                     self.emit(Event::Text { thought, text });
@@ -3030,6 +3231,7 @@ fn context_full(error: &str) -> bool {
             "context_length",
             "context_length_exceeded",
             "maximum context",
+            "prompt exceeds",
             "prompt is too long",
             "too many tokens",
             "input is too long",
@@ -3038,6 +3240,16 @@ fn context_full(error: &str) -> bool {
         ]
         .iter()
         .any(|p| e.contains(p))
+}
+
+/// Server refused the chat shape (e.g. no user message) — usually a compaction bug.
+fn invalid_prompt_after_compact(error: &str) -> bool {
+    let e = error.to_lowercase();
+    e.starts_with("http 400")
+        && (e.contains("invalid_prompt")
+            || e.contains("no user query")
+            || e.contains("no user message")
+            || e.contains("missing user"))
 }
 
 /// One tool call the endpoint asked for.
@@ -4643,25 +4855,31 @@ mod tests {
     }
 
     /// A conversation past the model's context window (#21294): the endpoint's refusal compacts
-    /// aggressively and retries once, so the conversation goes on; a message too long on its own
-    /// says to start a new chat instead of failing the same way on every later message.
+    /// aggressively and retries, so the conversation goes on; a message too long on its own after
+    /// three retries offers a new chat instead of failing the same way on every later message.
     #[test]
     fn a_conversation_past_the_context_window_compacts_and_retries_once() {
         let seen = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
         let log = seen.clone();
+        let refuse_all = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let refuse_all_c = refuse_all.clone();
         let http: HttpFn = Arc::new(move |r: &HttpRequest| {
             if r.method == "GET" {
+                // /models and /props
+                if r.url.contains("/props") {
+                    return Ok((200, json!({"default_generation_settings": {"n_ctx": 131072}}).to_string().into_bytes()));
+                }
                 return Ok((200, b"{\"data\":[]}".to_vec()));
             }
             let body: Value = serde_json::from_slice(r.body.as_deref().unwrap_or(b"null")).unwrap();
             let users = body["messages"].as_array().unwrap().iter().filter(|m| m["role"] == "user").count();
             let huge = body.to_string().contains("huge");
             log.lock().unwrap().push(body);
-            if users > 2 || huge {
-                let refusal = json!({"error": {"message": "prompt is too long: 267259 tokens > 262135 maximum"}});
+            if refuse_all_c.load(Ordering::SeqCst) || users > 2 || huge {
+                let refusal = json!({"error": {"message": "prompt exceeds the 131072-token context; increase --context or shorten the conversation", "type": "invalid_request_error", "code": "context_length_exceeded"}});
                 return Ok((400, refusal.to_string().into_bytes()));
             }
-            Ok((200, json!({"choices": [{"message": {"role": "assistant", "content": "ok"}}]}).to_string().into_bytes()))
+            Ok((200, json!({"choices": [{"message": {"role": "assistant", "content": "ok"}}], "usage": {"prompt_tokens": 120, "completion_tokens": 5}}).to_string().into_bytes()))
         });
         let cfg = ApiConfig {
             name: "Test".into(),
@@ -4678,7 +4896,7 @@ mod tests {
             request_timeout_s: 300,
             reasoning_effort: String::new(),
             openai_responses: false,
-        context_window: super::super::compact::DEFAULT_CONTEXT_WINDOW
+            context_window: super::super::compact::DEFAULT_CONTEXT_WINDOW,
         };
         let ctx = StartContext { cwd: std::env::temp_dir(), bridge: None, tools: None, wake: Box::new(|| {}) };
         let mut b = ApiBackend::start(cfg, ctx).unwrap();
@@ -4689,9 +4907,9 @@ mod tests {
         }
         b.prompt(&[PromptPart::Text("three".into())]);
         let events = wait_for_turn(&mut b);
-        assert!(!events.iter().any(|e| matches!(e, Event::Error(_))), "{events:?}");
+        assert!(!events.iter().any(|e| matches!(e, Event::Error(_) | Event::OfferNewChat { .. })), "{events:?}");
         let note = tr!("ui.agent_chat_compacted");
-        assert!(events.iter().any(|e| matches!(e, Event::Text { thought: true, text } if text == note)), "{events:?}");
+        assert!(events.iter().any(|e| matches!(e, Event::Notice { text, error: false, .. } if text == note)), "{events:?}");
         assert!(matches!(events.last(), Some(Event::TurnEnded { reason }) if reason.is_empty()), "{events:?}");
         let asked: Vec<String> = seen.lock().unwrap().last().unwrap()["messages"]
             .as_array()
@@ -4702,11 +4920,18 @@ mod tests {
             .collect();
         assert!(asked.len() <= 2, "older turns compacted: {asked:?}");
         assert!(asked.iter().any(|m| m.contains("three")), "latest user message stays: {asked:?}");
-        // Too long on its own: one aggressive retry still fails, and the message says what to do.
+        // Too long on its own: three aggressive retries still fail → OfferNewChat.
+        refuse_all.store(true, Ordering::SeqCst);
         b.prompt(&[PromptPart::Text("huge".into())]);
         let events = wait_for_turn(&mut b);
-        let hint = tr!("ui.agent_chat_context_full_new_chat");
-        assert!(events.iter().any(|e| matches!(e, Event::Error(e) if e.starts_with("HTTP 400") && e.ends_with(hint))), "{events:?}");
+        let hint = tr!("ui.agent_chat_context_full_new_chat").to_string();
+        assert!(
+            events.iter().any(|e| match e {
+                Event::OfferNewChat { message } => message.contains("HTTP 400") && message.ends_with(&hint),
+                _ => false,
+            }),
+            "{events:?}"
+        );
         assert!(matches!(events.last(), Some(Event::TurnEnded { reason }) if reason == "error"), "{events:?}");
         assert!(context_full("HTTP 413: too large") && !context_full("HTTP 400 (unknown model)") && !context_full("HTTP 500 (context window)"));
         assert!(context_full("HTTP 400: input length and `max_tokens` exceed context limit: 198000 + 8192 > 200000"));
@@ -4714,6 +4939,7 @@ mod tests {
         assert!(context_full("HTTP 400 (max_tokens must be at least 1, got -42)"));
         assert!(context_full("HTTP 400 (max_completion_tokens must be at least 1)"));
         assert!(context_full("HTTP 400 (prompt exceeds context; error_code=context_length_exceeded)"));
+        assert!(context_full("HTTP 400 (prompt exceeds the 131072-token context; increase --context or shorten the conversation)"));
         assert!(!context_full("HTTP 500 (max_tokens must be at least 1)"));
         assert!(!context_full("HTTP 400 (max_tokens must be an integer)"));
         // A retry in the middle of a turn keeps that turn's reasoning: only finished turns lose it.
@@ -4726,8 +4952,7 @@ mod tests {
             json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t", "content": "done"}]}),
         ];
         drop_finished_thinking(&mut history);
-        assert_eq!(history[1]["content"], json!([{"type": "text", "text": "ok"}]), "a finished turn loses its reasoning");
-        assert_eq!(history[3]["content"][0], thinking, "the turn under way keeps its reasoning");
+        assert_eq!(history[1]["content"], json!([{"type": "text", "text": "ok"}]), "a finished turn loses its reasoning");        assert_eq!(history[3]["content"][0], thinking, "the turn under way keeps its reasoning");
         b.shutdown(true);
     }
 
@@ -5712,7 +5937,8 @@ mod tests {
             no_stream_options: Default::default(),
             no_cache_control: Default::default(),
             service_tier: ServiceTier::Default,
-            last_prompt_tokens: None,
+            estimate: super::super::compact::EstimateState::from_config(super::super::compact::DEFAULT_CONTEXT_WINDOW),
+            last_request_chars: 0,
         };
         (w, seen)
     }
@@ -7023,5 +7249,325 @@ mod tests {
         assert!(super::map_tool("call_command", &json!({})).is_err());
         let ok = super::map_tool("undo", &json!({})).unwrap();
         assert_eq!(ok.0, "engine.execute");
+    }
+
+    /// Mock OpenAI server that counts tokens as `body_bytes / 2` with an 8k hard limit.
+    /// Enforces a user message and valid tool_call pairing (like gufo-flashnext).
+    /// A 40+ step tool-heavy turn with ~20 KB tool results must never surface an overflow.
+    #[test]
+    fn tool_heavy_conversation_never_surfaces_overflow_under_strict_limit() {
+        const LIMIT: usize = 8_192;
+        let step = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let seen_overflow = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen_invalid = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sizes = Arc::new(std::sync::Mutex::new(Vec::<usize>::new()));
+        let overflow_flag = seen_overflow.clone();
+        let invalid_flag = seen_invalid.clone();
+        let sizes_c = sizes.clone();
+        let step_c = step.clone();
+        let http: HttpFn = Arc::new(move |r: &HttpRequest| {
+            if r.method == "GET" {
+                if r.url.contains("/props") {
+                    return Ok((200, json!({"default_generation_settings": {"n_ctx": LIMIT as u64}}).to_string().into_bytes()));
+                }
+                return Ok((200, b"{\"data\":[]}".to_vec()));
+            }
+            let body = r.body.clone().unwrap_or_default();
+            let parsed: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            let messages = parsed["messages"].as_array().cloned().unwrap_or_default();
+            let has_user = messages.iter().any(|m| m["role"] == "user");
+            if !has_user {
+                invalid_flag.store(true, Ordering::SeqCst);
+                let refusal = json!({
+                    "error": {
+                        "message": "No user query found in messages.",
+                        "type": "invalid_request_error",
+                        "code": "invalid_prompt"
+                    }
+                });
+                return Ok((400, refusal.to_string().into_bytes()));
+            }
+            // Every tool message must reference a prior assistant tool_call id.
+            let mut open_ids = std::collections::HashSet::<String>::new();
+            for m in &messages {
+                match m["role"].as_str() {
+                    Some("assistant") => {
+                        open_ids.clear();
+                        if let Some(calls) = m["tool_calls"].as_array() {
+                            for c in calls {
+                                if let Some(id) = c["id"].as_str() {
+                                    open_ids.insert(id.to_string());
+                                }
+                            }
+                        }
+                    }
+                    Some("tool") => {
+                        let id = m["tool_call_id"].as_str().unwrap_or("");
+                        if !open_ids.remove(id) {
+                            invalid_flag.store(true, Ordering::SeqCst);
+                            let refusal = json!({
+                                "error": {
+                                    "message": "No user query found in messages.",
+                                    "type": "invalid_request_error",
+                                    "code": "invalid_prompt"
+                                }
+                            });
+                            return Ok((400, refusal.to_string().into_bytes()));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            sizes_c.lock().unwrap().push(body.len());
+            let tokens = body.len() / 2;
+            if tokens > LIMIT {
+                overflow_flag.store(true, Ordering::SeqCst);
+                let refusal = json!({
+                    "error": {
+                        "message": format!("prompt exceeds the {LIMIT}-token context; increase --context or shorten the conversation"),
+                        "type": "invalid_request_error",
+                        "code": "context_length_exceeded"
+                    }
+                });
+                return Ok((400, refusal.to_string().into_bytes()));
+            }
+            let n = step_c.fetch_add(1, Ordering::SeqCst);
+            let usage = json!({"prompt_tokens": tokens as u64, "completion_tokens": 8});
+            if n < 42 {
+                let id = format!("c{n}");
+                Ok((
+                    200,
+                    json!({
+                        "choices": [{"message": {
+                            "role": "assistant",
+                            "content": null,
+                            "tool_calls": [{"id": id, "type": "function", "function": {"name": "inspect_design", "arguments": "{\"measure\":true}"}}]
+                        }}],
+                        "usage": usage
+                    })
+                    .to_string()
+                    .into_bytes(),
+                ))
+            } else {
+                Ok((
+                    200,
+                    json!({
+                        "choices": [{"message": {"role": "assistant", "content": "done after many tools"}}],
+                        "usage": usage
+                    })
+                    .to_string()
+                    .into_bytes(),
+                ))
+            }
+        });
+        let (tools_tx, tools_rx) = std::sync::mpsc::channel::<crate::ControlRequest>();
+        std::thread::spawn(move || {
+            while let Ok(req) = tools_rx.recv() {
+                let big = "G".repeat(20_000);
+                let _ = req.reply.send(json!({"ok": true, "result": {"blob": big, "ok": true}}));
+            }
+        });
+        let cfg = ApiConfig {
+            name: "Strict".into(),
+            protocol: Protocol::OpenAi,
+            base_url: "http://127.0.0.1:9/v1".into(),
+            alternate_base_url: String::new(),
+            fallback_enabled: false,
+            auto_attach_view: false,
+            model: "m".into(),
+            allow_insecure_http: true,
+            key: None,
+            http,
+            http_stream: None,
+            request_timeout_s: 300,
+            reasoning_effort: String::new(),
+            openai_responses: false,
+            context_window: LIMIT as u64,
+        };
+        let ctx = StartContext {
+            cwd: std::env::temp_dir(),
+            bridge: None,
+            tools: Some(tools_tx),
+            wake: Box::new(|| {}),
+        };
+        let mut b = ApiBackend::start(cfg, ctx).unwrap();
+        b.prompt(&[PromptPart::Text("run many inspects".into())]);
+        let mut events = Vec::new();
+        let start = web_time::Instant::now();
+        while !events.iter().any(|e| matches!(e, Event::TurnEnded { .. })) && start.elapsed() < Duration::from_secs(60) {
+            events.extend(b.poll());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            !seen_overflow.load(Ordering::SeqCst),
+            "server saw a request over the {LIMIT}-token limit; compaction failed to stay under budget. events={events:?}"
+        );
+        assert!(
+            !seen_invalid.load(Ordering::SeqCst),
+            "server saw invalid_prompt (missing user or orphan tool). events={events:?}"
+        );
+        assert!(!events.iter().any(|e| matches!(e, Event::Error(_) | Event::OfferNewChat { .. })), "{events:?}");
+        let note = tr!("ui.agent_chat_compacted");
+        assert!(
+            events.iter().any(|e| matches!(e, Event::Notice { text, error: false, .. } if text == note)),
+            "expected compacted note when trimming tool-heavy history: {events:?}"
+        );
+        assert!(matches!(events.last(), Some(Event::TurnEnded { reason }) if reason.is_empty()), "{events:?}");
+        assert!(step.load(Ordering::SeqCst) >= 40, "expected 40+ tool steps, got {}", step.load(Ordering::SeqCst));
+        b.shutdown(true);
+    }
+
+    /// Server rejects once with context_length_exceeded; the retry after compaction succeeds.
+    #[test]
+    fn context_overflow_retries_once_and_succeeds() {
+        let attempts = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let a = attempts.clone();
+        let http: HttpFn = Arc::new(move |r: &HttpRequest| {
+            if r.method == "GET" {
+                if r.url.contains("/props") {
+                    return Ok((200, json!({"default_generation_settings": {"n_ctx": 8192}}).to_string().into_bytes()));
+                }
+                return Ok((200, b"{\"data\":[]}".to_vec()));
+            }
+            let n = a.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                let refusal = json!({
+                    "error": {
+                        "message": "prompt exceeds the 8192-token context; increase --context or shorten the conversation",
+                        "type": "invalid_request_error",
+                        "code": "context_length_exceeded"
+                    }
+                });
+                return Ok((400, refusal.to_string().into_bytes()));
+            }
+            Ok((
+                200,
+                json!({
+                    "choices": [{"message": {"role": "assistant", "content": "recovered"}}],
+                    "usage": {"prompt_tokens": 400, "completion_tokens": 3}
+                })
+                .to_string()
+                .into_bytes(),
+            ))
+        });
+        let cfg = ApiConfig {
+            name: "Retry".into(),
+            protocol: Protocol::OpenAi,
+            base_url: "http://127.0.0.1:9/v1".into(),
+            alternate_base_url: String::new(),
+            fallback_enabled: false,
+            auto_attach_view: false,
+            model: "m".into(),
+            allow_insecure_http: true,
+            key: None,
+            http,
+            http_stream: None,
+            request_timeout_s: 300,
+            reasoning_effort: String::new(),
+            openai_responses: false,
+            context_window: 8_192,
+        };
+        let ctx = StartContext { cwd: std::env::temp_dir(), bridge: None, tools: None, wake: Box::new(|| {}) };
+        let mut b = ApiBackend::start(cfg, ctx).unwrap();
+        // Seed a few turns so force-compaction has older content to drop.
+        for text in ["alpha", "beta", "gamma"] {
+            b.prompt(&[PromptPart::Text(text.into())]);
+            let _ = wait_for_turn(&mut b);
+        }
+        // Reset attempts so the next prompt's first request is the intentional refusal.
+        attempts.store(0, Ordering::SeqCst);
+        b.prompt(&[PromptPart::Text("delta".into())]);
+        let events = wait_for_turn(&mut b);
+        assert!(!events.iter().any(|e| matches!(e, Event::Error(_) | Event::OfferNewChat { .. })), "{events:?}");
+        let note = tr!("ui.agent_chat_compacted");
+        assert!(events.iter().any(|e| matches!(e, Event::Notice { text, error: false, .. } if text == note)), "{events:?}");
+        assert!(events.iter().any(|e| matches!(e, Event::Text { text, .. } if text == "recovered")), "{events:?}");
+        assert!(attempts.load(Ordering::SeqCst) >= 2, "expected refuse then success");
+        b.shutdown(true);
+    }
+
+    /// Overflow retries must shrink the request body on each attempt (60% → 40% → 25%).
+    #[test]
+    fn context_overflow_retries_shrink_the_body_each_time() {
+        let refuse = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let refuse_c = refuse.clone();
+        let bodies = Arc::new(std::sync::Mutex::new(Vec::<usize>::new()));
+        let bodies_c = bodies.clone();
+        let http: HttpFn = Arc::new(move |r: &HttpRequest| {
+            if r.method == "GET" {
+                if r.url.contains("/props") {
+                    return Ok((200, json!({"default_generation_settings": {"n_ctx": 4096}}).to_string().into_bytes()));
+                }
+                return Ok((200, b"{\"data\":[]}".to_vec()));
+            }
+            if refuse_c.load(Ordering::SeqCst) {
+                let len = r.body.as_ref().map(|b| b.len()).unwrap_or(0);
+                bodies_c.lock().unwrap().push(len);
+                let refusal = json!({
+                    "error": {
+                        "message": "prompt exceeds the 2048-token context; increase --context or shorten the conversation",
+                        "type": "invalid_request_error",
+                        "code": "context_length_exceeded"
+                    }
+                });
+                return Ok((400, refusal.to_string().into_bytes()));
+            }
+            Ok((
+                200,
+                json!({
+                    "choices": [{"message": {"role": "assistant", "content": "ok"}}],
+                    "usage": {"prompt_tokens": 200, "completion_tokens": 2}
+                })
+                .to_string()
+                .into_bytes(),
+            ))
+        });
+        let cfg = ApiConfig {
+            name: "Shrink".into(),
+            protocol: Protocol::OpenAi,
+            base_url: "http://127.0.0.1:9/v1".into(),
+            alternate_base_url: String::new(),
+            fallback_enabled: false,
+            auto_attach_view: false,
+            model: "m".into(),
+            allow_insecure_http: true,
+            key: None,
+            http,
+            http_stream: None,
+            request_timeout_s: 300,
+            reasoning_effort: String::new(),
+            openai_responses: false,
+            context_window: 4_096,
+        };
+        let ctx = StartContext { cwd: std::env::temp_dir(), bridge: None, tools: None, wake: Box::new(|| {}) };
+        let mut b = ApiBackend::start(cfg, ctx).unwrap();
+        // Seed bulky turns so there is something to drop on each retry.
+        for i in 0..5 {
+            b.prompt(&[PromptPart::Text(format!("seed {i} {}", "X".repeat(2_000)).into())]);
+            let _ = wait_for_turn(&mut b);
+        }
+        refuse.store(true, Ordering::SeqCst);
+        bodies.lock().unwrap().clear();
+        b.prompt(&[PromptPart::Text(format!("final {}", "Y".repeat(2_000)).into())]);
+        let events = wait_for_turn(&mut b);
+        assert!(events.iter().any(|e| matches!(e, Event::OfferNewChat { .. })), "{events:?}");
+        let note = tr!("ui.agent_chat_compacted");
+        assert!(events.iter().any(|e| matches!(e, Event::Notice { text, error: false, .. } if text == note)), "{events:?}");
+        let sizes = bodies.lock().unwrap().clone();
+        assert!(sizes.len() >= 3, "expected several overflow attempts, got {sizes:?}");
+        // First retry must shrink; later retries must not grow (may already be minimal).
+        assert!(sizes[1] < sizes[0], "first retry did not shrink: {sizes:?}");
+        for i in 2..sizes.len() {
+            // Allow a few bytes of serialization noise; never grow meaningfully.
+            assert!(
+                sizes[i] <= sizes[i - 1].saturating_add(32),
+                "retry {i} grew the body: {sizes:?}"
+            );
+        }
+        assert!(
+            sizes.last().copied().unwrap_or(0) < sizes[0],
+            "final retry was not smaller than the overflowing request: {sizes:?}"
+        );
+        b.shutdown(true);
     }
 }

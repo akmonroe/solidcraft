@@ -12,12 +12,11 @@ use jni::objects::{JClass, JObject, JString};
 use jni::refs::{Global, LoaderContext};
 use jni::{Env, JValue, JavaVM, jni_sig, jni_str};
 
-/// The Activity's class, as the Rust side calls it.
-const CLASS: &str = "io.tangencylabs.solidcraft.SolidCraftActivity";
-
 struct Bridge {
     vm: JavaVM,
     class: Global<JClass<'static>>,
+    #[allow(dead_code)] // kept for diagnostics / FieldCraft hosts that log the class name
+    activity_class: &'static str,
 }
 
 static BRIDGE: OnceLock<Bridge> = OnceLock::new();
@@ -25,7 +24,8 @@ static BRIDGE: OnceLock<Bridge> = OnceLock::new();
 static WAKE: OnceLock<egui::Context> = OnceLock::new();
 
 /// Find the Activity's class. Call on the `android_main` thread before anything else here.
-pub fn init() -> Result<(), String> {
+/// `activity_class` is the fully-qualified Java class (see [`craft_android::HostConfig`]).
+pub fn init(activity_class: &'static str) -> Result<(), String> {
     if BRIDGE.get().is_some() {
         return Ok(());
     }
@@ -33,12 +33,12 @@ pub fn init() -> Result<(), String> {
     let vm = JavaVM::singleton().map_err(|e| format!("no Java VM: {e}"))?;
     let class = vm
         .attach_current_thread(|env| -> jni::errors::Result<Global<JClass<'static>>> {
-            let name = jni::strings::JNIString::from(CLASS);
+            let name = jni::strings::JNIString::from(activity_class);
             let class = LoaderContext::None.load_class(env, &name, true)?;
             env.new_global_ref(class)
         })
-        .map_err(|e| format!("no {CLASS}: {e}"))?;
-    let _ = BRIDGE.set(Bridge { vm, class });
+        .map_err(|e| format!("no {activity_class}: {e}"))?;
+    let _ = BRIDGE.set(Bridge { vm, class, activity_class });
     Ok(())
 }
 
@@ -294,7 +294,7 @@ pub fn assistant_clear_finished() {
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_io_tangencylabs_solidcraft_SolidCraftActivity_nativeWake(_env: *mut jni::sys::JNIEnv, _class: jni::sys::jclass) {
     let _ = std::panic::catch_unwind(|| {
-        crate::assistant::wake_logic();
+        craft_android::assistant::wake_logic();
         if let Some(ctx) = WAKE.get() {
             ctx.request_repaint();
         }
@@ -306,7 +306,7 @@ pub extern "system" fn Java_io_tangencylabs_solidcraft_SolidCraftActivity_native
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_io_tangencylabs_solidcraft_SolidCraftActivity_nativeAssistantStop(_env: *mut jni::sys::JNIEnv, _class: jni::sys::jclass) {
     let _ = std::panic::catch_unwind(|| {
-        crate::assistant::request_stop();
+        craft_android::assistant::request_stop();
     });
 }
 
@@ -320,6 +320,6 @@ pub extern "system" fn Java_io_tangencylabs_solidcraft_SolidCraftActivity_native
     allow: jni::sys::jboolean,
 ) {
     let _ = std::panic::catch_unwind(|| {
-        crate::assistant::request_approval(id as u64, allow);
+        craft_android::assistant::request_approval(id as u64, allow);
     });
 }

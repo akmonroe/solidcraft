@@ -709,6 +709,8 @@ pub struct AgentChat {
     plan_approved: bool,
     /// New chat is waiting for the user's yes (a message is running or queued).
     pub confirm_new: bool,
+    /// Scroll the transcript so this item index is on screen (set when a compaction notice lands).
+    pub(crate) reveal_item: Option<usize>,
     /// The export dialog is open, with this choice for including tool details.
     #[cfg(not(target_arch = "wasm32"))]
     export_tools: Option<bool>,
@@ -1364,7 +1366,7 @@ impl AgentChat {
             // A newer chat result supersedes the old test, including one still in flight.
             self.settings.tests.remove(&self.running_id);
         }
-        if matches!(e, Event::Text { .. } | Event::Tool { .. } | Event::Plan(_))
+        if matches!(e, Event::Text { .. } | Event::Tool { .. } | Event::Plan(_) | Event::Notice { .. })
             && let Some(turn) = self.turn.as_mut()
         {
             turn.heard = crate::now_ms();
@@ -1596,6 +1598,14 @@ impl AgentChat {
                     }
                     _ => {}
                 }
+            }
+            Event::OfferNewChat { message } => {
+                self.notice(message, true);
+                self.confirm_new = true;
+            }
+            Event::Notice { text, error } => {
+                self.notice(text, error);
+                self.reveal_item = Some(self.items.len().saturating_sub(1));
             }
             Event::Exited { tail } => {
                 self.clear_config();
@@ -2103,7 +2113,7 @@ fn poll_model_probes(app: &mut SolveApp, ctx: &egui::Context) {
                         probe.models_cached_at.get_or_insert_with(std::time::Instant::now);
                     }
                 }
-                Event::AuthRequired { .. } | Event::Error(_) | Event::Exited { .. } => {
+                Event::AuthRequired { .. } | Event::Error(_) | Event::OfferNewChat { .. } | Event::Exited { .. } => {
                     done = true;
                 }
                 _ => {}
