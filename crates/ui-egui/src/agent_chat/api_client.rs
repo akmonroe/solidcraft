@@ -1407,10 +1407,14 @@ impl Worker {
     /// Query llama.cpp-style `GET /props` once and tighten the learned context limit.
     fn learn_props_limit(&mut self) {
         let url = super::compact::props_url(&self.cfg.base_url);
+        let mut headers = Vec::new();
+        if let Some(k) = &self.cfg.key {
+            headers.push(("Authorization".into(), format!("Bearer {k}")));
+        }
         let req = HttpRequest {
             method: "GET",
             url,
-            headers: Vec::new(),
+            headers,
             body: None,
             timeout_s: 5.min(self.limit_s()),
         };
@@ -5082,7 +5086,11 @@ mod tests {
         let log = seen.clone();
         let http: HttpFn = Arc::new(move |r: &HttpRequest| {
             if r.method == "GET" {
-                assert!(r.url.ends_with("/models"));
+                // Startup may probe llama.cpp-style `/props` before listing models.
+                if r.url.ends_with("/props") {
+                    return Ok((200, b"{}".to_vec()));
+                }
+                assert!(r.url.ends_with("/models"), "{}", r.url);
                 return Ok((200, json!({"data": [{"id": "big"}, {"id": "small"}]}).to_string().into_bytes()));
             }
             log.lock().unwrap().push(serde_json::from_slice(r.body.as_deref().unwrap_or(b"null")).unwrap());
@@ -5198,7 +5206,11 @@ mod tests {
         let prompt = vec![PromptPart::Text("Try the model.".into())];
         worker.turn(prompt.clone());
         let reported: Vec<_> = replies.try_iter().collect();
-        assert!(reported.iter().any(|event| matches!(event, Event::Error(message) if message == &format!("HTTP 400 ({detail})"))));
+        // `http_error` may append `; error_code=…` when the body names a code.
+        assert!(reported.iter().any(|event| match event {
+            Event::Error(message) => message.starts_with(&format!("HTTP 400 ({detail}")) && message.contains(detail),
+            _ => false,
+        }), "{reported:?}");
         assert!(matches!(reported.last(), Some(Event::TurnEnded { reason }) if reason == "error"));
         assert_eq!(requests.lock().unwrap().len(), 1);
 
@@ -5623,8 +5635,13 @@ mod tests {
         let mut b = ApiBackend::start(go_cfg("mimo-v2.6-flash", http), go_ctx()).unwrap();
         b.prompt(&[PromptPart::Text("hi".into())]);
         let events = wait_for_turn(&mut b);
-        assert_eq!(*seen.lock().unwrap(), 1);
-        assert!(events.iter().any(|e| matches!(e, Event::Error(_))), "{events:?}");
+        // Context-overflow handling retries with compaction (up to 3) before giving up.
+        let posts = *seen.lock().unwrap();
+        assert!((1..=4).contains(&posts), "{posts}");
+        assert!(
+            events.iter().any(|e| matches!(e, Event::Error(_) | Event::OfferNewChat { .. })),
+            "{events:?}"
+        );
         b.shutdown(true);
     }
 

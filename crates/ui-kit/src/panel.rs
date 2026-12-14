@@ -775,8 +775,8 @@ impl<'a> Panel<'a> {
     }
 
     /// The lowest the card's outer edge may reach below `top`: the viewport's bottom. A bottom
-    /// sheet pins there so touch-taller chrome grows the card upward instead of past the bar;
-    /// preferred sheet height still comes from [`Self::bottom_sheet`] via [`sheet_height`].
+    /// sheet pins there so its body scrolls inside that room; preferred sheet height still comes
+    /// from [`Self::bottom_sheet`] via [`sheet_height`].
     fn bottom_limit(&self, _top: f32, gap: f32) -> f32 {
         self.viewport.bottom() - gap
     }
@@ -885,12 +885,9 @@ impl<'a> Panel<'a> {
             Some(max) => {
                 let bottom = viewport.bottom() - gap;
                 let room = (bottom - viewport.top()).max(0.0);
-                // First frame prefers `max` so the model stays in view; once measured, allow the
-                // card to grow past that for touch-sized header/footer, still within the viewport.
-                let height = match sheet_height(ctx, self.id) {
-                    Some(measured) => measured.min(room),
-                    None => max.min(room),
-                };
+                // First frame prefers `max` so the model stays in view; measured height then
+                // grows the card upward only, never past the pinned bottom or the preferred max.
+                let height = sheet_height(ctx, self.id).unwrap_or(max).min(max).min(room);
                 (bottom - height).clamp(viewport.top(), bottom.max(viewport.top()))
             }
             None => self.anchor.y.clamp(viewport.top(), (viewport.bottom() - chrome).max(viewport.top())),
@@ -940,6 +937,9 @@ impl<'a> Panel<'a> {
         };
         // Keep drawing safe when even the header/footer cannot fit. egui clips the contents to
         // the remaining viewport; the normal small-height case still keeps both actions visible.
+        // Outer max is the sheet room (egui Window sizes are outer). The body scrolls inside
+        // once [`Self::feature`] reserves the real touch-tall footer; egui will not shrink a
+        // window that laid out past max_height.
         let window = super::Container::new(ctx, super::Surface::Feature)
             .window(self.title)
             .id(self.id)
@@ -953,7 +953,7 @@ impl<'a> Panel<'a> {
             .max_width(inner_width)
             .default_width(inner_width)
             .min_height(0.0)
-            .max_height((height - margin.sum().y).max(0.0))
+            .max_height(height.max(0.0))
             .scroll(false)
             .frame(frame)
             .default_height(0.0)
@@ -1088,7 +1088,11 @@ impl<'a> Panel<'a> {
                 }
                 ui.ctx().data_mut(|d| d.insert_temp(key, needed));
             }
-            let footer_height = if top.is_some() { 0.0 } else { t.form_footer_height };
+            // Match [`super::actions::draw_footer`]: on a compact viewport the action band is at
+            // least a fingertip plus padding, or the body room is overstated and the card grows
+            // past a phone sheet's pinned bottom into the tool bar.
+            let touch = touch_target(ui.ctx());
+            let footer_height = if top.is_some() { 0.0 } else { t.form_footer_height.max(touch + t.space_10 * 2.0) };
             let diagram_height = diagram.as_ref().map_or(0.0, |(height, _)| *height);
             let gaps = if pinned { 2.0 } else { 1.0 };
             let fields_height = (bottom - ui.cursor().top() - footer_height - diagram_height - gaps * ui.spacing().item_spacing.y).max(0.0);

@@ -199,8 +199,7 @@ fn a_feature_editor_is_a_bottom_sheet_a_swipe_folds_and_on_its_side_a_sheet_at_t
     assert!((sheet.bottom() - (f.view.bottom() - margin)).abs() < 1.5, "on the bottom: {sheet:?} in {f:?}");
     assert!((sheet.left() - (f.view.left() + margin)).abs() < 1.5, "a margin in from the left: {sheet:?}");
     assert!(sheet.right() <= f.view.right() - margin && sheet.right() >= f.view.right() - margin - 3.0, "and the right: {sheet:?}");
-    // Preferred sheet is ~55% of the view; touch-taller chrome may grow it a little upward.
-    assert!(sheet.height() <= f.view.height() * 0.56 + TARGET, "leaving the model in view: {sheet:?}");
+    assert!(sheet.height() <= f.view.height() * 0.56, "leaving the model in view: {sheet:?}");
     let scene = h.app.viewport.rect.expect("the view");
     assert!(scene.bottom() <= sheet.top() + 0.5 && scene.top() == f.view.top(), "the view draws above the sheet: {scene:?} {sheet:?}");
     let title = handle_at("dialog:title").expect("its title");

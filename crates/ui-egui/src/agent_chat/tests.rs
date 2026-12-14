@@ -4026,6 +4026,13 @@ fn new_chat_resets_the_running_service_tier_after_the_endpoint_url_changes() {
         &json!({"add_agent": {"id": "api-1", "kind": "api", "base_url": "http://localhost:11435/v1", "model": "fast", "openai_responses": true}}),
     )
     .unwrap();
+    // Changing the endpoint URL disconnects the running chat. Put the script back as a
+    // still-running session whose `running_endpoint` is the *old* URL, so a Default preference
+    // does not yet rewrite the live tier — New chat must.
+    app.agent_chat.backend = Some(Box::new(script.clone()));
+    app.agent_chat.state = Some(State::Ready);
+    app.agent_chat.running_endpoint = "http://localhost:11434/v1".into();
+    *script.service_tier.lock().unwrap() = ServiceTier::Fast;
     set_service_tier(&mut app, ServiceTier::Ultrafast);
     set_service_tier(&mut app, ServiceTier::Default);
     assert!(app.agent_chat.api_service_tier.is_none());
