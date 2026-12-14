@@ -1320,6 +1320,12 @@ impl Worker {
             after_chars = super::compact::request_char_count(&self.note, tools.as_ref(), &self.history);
             after_tokens = super::compact::estimate_request_tokens(&self.note, tools.as_ref(), &self.history, &self.estimate);
         }
+        // At system+latest-user minimum, drop the synthetic Continued note before the final size check.
+        if super::compact::drop_synthetic_continued_if_minimum(&mut self.history) {
+            changed = true;
+            after_chars = super::compact::request_char_count(&self.note, tools.as_ref(), &self.history);
+            after_tokens = super::compact::estimate_request_tokens(&self.note, tools.as_ref(), &self.history, &self.estimate);
+        }
         if after_tokens > budget {
             changed |= super::compact::truncate_latest_user_to_budget(
                 &self.note,
@@ -1332,6 +1338,9 @@ impl Worker {
             after_tokens = super::compact::estimate_request_tokens(&self.note, tools.as_ref(), &self.history, &self.estimate);
         }
         let _ = super::compact::ensure_chat_shape(&mut self.history);
+        if super::compact::drop_synthetic_continued_if_minimum(&mut self.history) {
+            changed = true;
+        }
         log::info!(
             "assistant: overflow retry {attempt}: chars {before_chars} → {after_chars}, tokens ~{before_tokens} → ~{after_tokens} (budget={budget}, changed={changed}, has_user={})",
             super::compact::has_user_query(&self.history)

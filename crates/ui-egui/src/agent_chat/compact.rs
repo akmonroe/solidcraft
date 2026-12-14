@@ -48,6 +48,11 @@ pub const SYNTHETIC_USER_AFTER_COMPACT: &str =
 const BUDGET_SAFETY_PERCENT: u64 = 15;
 /// Extra estimate margin on top of the calibrated (or default) chars-per-token (percent).
 const ESTIMATE_MARGIN_PERCENT: u64 = 10;
+/// When the estimate is within this percent of the hard limit, switch to a denser chars/token
+/// (matches the mock server's `bytes/2` counting more closely so we do not under-send).
+const NEAR_LIMIT_PERCENT: u64 = 10;
+/// Conservative chars-per-token used near the hard limit (ASCII ≈ bytes/2).
+const CONSERVATIVE_CHARS_PER_TOKEN: f64 = 2.0;
 
 /// Running estimate state: chars-per-token ratio and the best-known context limit.
 #[derive(Clone, Debug)]
@@ -286,13 +291,78 @@ fn image_data_uri_payload_len(s: &str) -> usize {
 
 /// Estimate tokens for system + tools + history with the running ratio.
 /// Image base64 is estimated at [`IMAGE_CHARS_PER_TOKEN`] so vision payloads are not undercounted.
+/// When the normal estimate (or a denser `chars/2` estimate) sits within 10% of the hard limit,
+/// the denser estimate wins so overflow mocks that use `bytes/2` are not under-counted.
 pub fn estimate_request_tokens(system: &str, tools: Option<&Value>, history: &[Value], state: &EstimateState) -> u64 {
     let total_chars = request_char_count(system, tools, history);
     let image_chars = image_base64_chars(history).min(total_chars);
     let text_chars = total_chars.saturating_sub(image_chars);
     let text_tokens = estimate_tokens_with(text_chars, state.chars_per_token);
     let image_tokens = estimate_tokens_with(image_chars, IMAGE_CHARS_PER_TOKEN);
-    text_tokens.saturating_add(image_tokens)
+    let normal = text_tokens.saturating_add(image_tokens);
+    let limit = state.learned_window.max(1);
+    let near = |tokens: u64| tokens.saturating_mul(100) >= limit.saturating_mul(100 - NEAR_LIMIT_PERCENT);
+    if near(normal) {
+        let dense_cpt = state.chars_per_token.min(CONSERVATIVE_CHARS_PER_TOKEN);
+        let dense_text = estimate_tokens_with(text_chars, dense_cpt);
+        return dense_text.saturating_add(image_tokens).max(normal);
+    }
+    // Preemptive: if a denser count would already be near the limit, use it now.
+    let dense_text = estimate_tokens_with(text_chars, CONSERVATIVE_CHARS_PER_TOKEN);
+    let dense = dense_text.saturating_add(image_tokens);
+    if near(dense) {
+        return dense.max(normal);
+    }
+    normal
+}
+
+/// True when history is only the latest user turn (no tool results / assistant turns left).
+pub fn is_minimum_history(history: &[Value]) -> bool {
+    let users = history.iter().filter(|m| starts_a_turn(m)).count();
+    let non_user = history.iter().filter(|m| !starts_a_turn(m)).count();
+    users <= 1 && non_user == 0
+}
+
+/// Drop the synthetic `[Continued after compaction]` wrapper when the request is already at its
+/// minimum (system + latest user only), so the final retry is not inflated by that note.
+pub fn drop_synthetic_continued_if_minimum(history: &mut Vec<Value>) -> bool {
+    if !is_minimum_history(history) {
+        return false;
+    }
+    let Some(msg) = history.iter_mut().find(|m| starts_a_turn(m)) else {
+        return false;
+    };
+    let Some(text) = msg.get("content").and_then(Value::as_str).map(str::to_owned) else {
+        return false;
+    };
+    let trimmed = text
+        .strip_prefix(SYNTHETIC_USER_AFTER_COMPACT)
+        .or_else(|| {
+            text.strip_prefix("[Continued after compaction]")
+                .map(|s| s.trim_start_matches([' ', '\n']))
+        })
+        .map(str::trim_start);
+    let Some(rest) = trimmed.filter(|s| !s.is_empty() && *s != text.as_str()) else {
+        // Also strip a "Current task: " line left by emergency_shrink.
+        if let Some(task) = text
+            .lines()
+            .find_map(|l| l.strip_prefix("Current task: "))
+            .filter(|s| !s.is_empty())
+        {
+            msg["content"] = Value::String(task.to_owned());
+            return true;
+        }
+        return false;
+    };
+    let cleaned = rest
+        .strip_prefix("Current task:")
+        .map(str::trim_start)
+        .unwrap_or(rest);
+    if cleaned.is_empty() || cleaned == text {
+        return false;
+    }
+    msg["content"] = Value::String(cleaned.to_owned());
+    true
 }
 
 /// Parse `N` from overflow text like `prompt exceeds the 131072-token context`.
@@ -920,7 +990,10 @@ pub fn force_shrink_for_retry(history: &mut Vec<Value>, max_tool_chars: usize) -
 
 /// Replace history with a single synthetic user message summarizing what was there.
 /// Always keeps the latest user query text so the server still sees a real task.
+/// When history is already at its minimum (only the latest user message), keep that text
+/// without wrapping it in the `[Continued after compaction]` note.
 pub fn emergency_shrink(history: &mut Vec<Value>) -> bool {
+    let already_minimum = is_minimum_history(history);
     let latest_user = history
         .iter()
         .rev()
@@ -929,6 +1002,23 @@ pub fn emergency_shrink(history: &mut Vec<Value>) -> bool {
         .map(|s| s.chars().take(500).collect::<String>())
         .filter(|s| !s.trim().is_empty());
     let summary = match latest_user {
+        Some(task) if already_minimum => {
+            // Already system+user only — do not inflate with the Continued note.
+            let without_wrap = task
+                .strip_prefix(SYNTHETIC_USER_AFTER_COMPACT)
+                .or_else(|| task.strip_prefix("[Continued after compaction]"))
+                .map(str::trim_start)
+                .unwrap_or(task.as_str());
+            let without_task = without_wrap
+                .strip_prefix("Current task:")
+                .map(str::trim_start)
+                .unwrap_or(without_wrap);
+            if without_task.is_empty() {
+                task
+            } else {
+                without_task.to_owned()
+            }
+        }
         Some(task) if task.contains("Continued after compaction") => {
             // Already synthetic — keep it, don't nest forever.
             task
@@ -1024,6 +1114,9 @@ pub fn compact_to_budget(
     if !under(history) && truncate_latest_user_to_budget(system, tools, history, budget, state) {
         outcome.changed = true;
         outcome.truncated = true;
+    }
+    if drop_synthetic_continued_if_minimum(history) {
+        outcome.changed = true;
     }
     // Always leave a valid OpenAI chat shape (user query + paired tool results).
     if ensure_chat_shape(history) {
@@ -1224,6 +1317,38 @@ mod tests {
         assert!(estimate_request_tokens("sys", None, &history, &state) <= budget);
         let body = history[0]["content"].as_str().unwrap();
         assert!(body.contains("trimmed to fit context") || body.chars().count() < 20_000);
+    }
+
+    #[test]
+    fn near_limit_estimate_uses_denser_chars_per_token() {
+        let state = EstimateState::from_config(2_048);
+        // ~1900 chars → normal (~chars/2.5+10%) stays under 90% of 2048, but chars/2 does not.
+        let body = "a".repeat(3_800);
+        let history = vec![json!({"role": "user", "content": body})];
+        let tokens = estimate_request_tokens("sys", None, &history, &state);
+        let loose = estimate_tokens_with(request_char_count("sys", None, &history), DEFAULT_CHARS_PER_TOKEN);
+        assert!(tokens >= loose, "near-limit estimate should be at least as high: dense={tokens} loose={loose}");
+        assert!(tokens >= 1_900, "dense estimate should track bytes/2 style, got {tokens}");
+    }
+
+    #[test]
+    fn emergency_shrink_at_minimum_drops_continued_note() {
+        let mut history = vec![json!({"role": "user", "content": "draw a flange"})];
+        assert!(is_minimum_history(&history));
+        assert!(emergency_shrink(&mut history));
+        let body = history[0]["content"].as_str().unwrap();
+        assert!(!body.contains("Continued after compaction"), "{body}");
+        assert!(body.contains("flange"), "{body}");
+    }
+
+    #[test]
+    fn drop_synthetic_continued_strips_wrapper_on_minimum_history() {
+        let mut history = vec![json!({
+            "role": "user",
+            "content": format!("{SYNTHETIC_USER_AFTER_COMPACT}\nCurrent task: keep going")
+        })];
+        assert!(drop_synthetic_continued_if_minimum(&mut history));
+        assert_eq!(history[0]["content"].as_str().unwrap(), "keep going");
     }
 
     #[test]
