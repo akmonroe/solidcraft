@@ -15,6 +15,7 @@ use jni::{Env, JValue, JavaVM, jni_sig, jni_str};
 struct Bridge {
     vm: JavaVM,
     class: Global<JClass<'static>>,
+    #[allow(dead_code)] // kept for diagnostics / FieldCraft hosts that log the class name
     activity_class: &'static str,
 }
 
@@ -39,16 +40,6 @@ pub fn init(activity_class: &'static str) -> Result<(), String> {
         .map_err(|e| format!("no {activity_class}: {e}"))?;
     let _ = BRIDGE.set(Bridge { vm, class, activity_class });
     Ok(())
-}
-
-/// The Activity class last passed to [`init`], when the bridge is up.
-pub fn activity_class() -> Option<&'static str> {
-    BRIDGE.get().map(|b| b.activity_class)
-}
-
-/// SolidCraft's Activity: call [`init`] with [`craft_android::HostConfig::SOLIDCRAFT`].
-pub fn init_solidcraft() -> Result<(), String> {
-    init(craft_android::HostConfig::SOLIDCRAFT.activity_class)
 }
 
 /// The context to wake when the Activity queues an event.
