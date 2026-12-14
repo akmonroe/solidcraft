@@ -3173,9 +3173,13 @@ fn conversation(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, room:
                 });
             }
             Item::Notice { text, error, .. } => {
-                ui_kit::assistant_banner(ui, if *error { ui_kit::AssistantTone::Error } else { ui_kit::AssistantTone::Neutral }, |ui| {
+                let banner = ui_kit::assistant_banner(ui, if *error { ui_kit::AssistantTone::Error } else { ui_kit::AssistantTone::Neutral }, |ui| {
                     ui.add(egui::Label::new(RichText::new(text).color(if *error { t.error } else { t.text_dim })).wrap());
                 });
+                if chat.reveal_item == Some(n) {
+                    banner.response.scroll_to_me(Some(egui::Align::Center));
+                    chat.reveal_item = None;
+                }
             }
         }
         took_line(ui, &stamp);

@@ -1,11 +1,14 @@
 //! Keep API chat requests under the model's context window before they are sent.
 //!
 //! Token estimate: character count / 2.5 until the first server `prompt_tokens` calibrates a
-//! running chars-per-token ratio. Every request counts the system note, the tools JSON, and
-//! every message (including tool-call arguments). Budget = learned window − max output − 15%.
-//! Trim order: stub old tool results → truncate oversized results (including recent) → fold
-//! old turns → drop oldest turns → hard-truncate while keeping system, latest user, and the
-//! latest tool call/result pair.
+//! running chars-per-token ratio. Base64 image payloads in tool results are counted separately
+//! at ~4 chars/token (vision APIs burn far more than plain text). Every request counts the
+//! system note, the tools JSON, and every message (including tool-call arguments). Budget =
+//! learned window − max output − 15%. Trim order: replace images in older tool results → stub
+//! old tool results → truncate oversized results (including recent) → fold old turns → drop
+//! oldest turns → hard-truncate while keeping system, latest user, and the latest tool
+//! call/result pair. Overflow retries target 60%/40%/25% of the *overflowing request's*
+//! estimated tokens (capped by the window budget).
 
 use serde_json::{Value, json};
 
@@ -21,12 +24,16 @@ pub const MAX_OUTPUT_TOKENS: u64 = 8_192;
 pub const KEEP_RECENT_TURNS: usize = 2;
 /// Conservative chars-per-token until the first calibration (chars / 2.5).
 pub const DEFAULT_CHARS_PER_TOKEN: f64 = 2.5;
+/// Vision / base64 image payloads: denser than text (~1 token per 4 base64 chars).
+pub const IMAGE_CHARS_PER_TOKEN: f64 = 4.0;
 /// Soft cap for a single tool result body (characters) before head/tail truncation.
 pub const MAX_TOOL_RESULT_CHARS: usize = 4_000;
 /// How many characters of head and of tail to keep when truncating an oversized tool result.
 pub const TOOL_RESULT_KEEP_EACH: usize = 1_500;
-/// Overflow retry budgets as fractions of the normal prompt budget (attempt 1, 2, 3).
+/// Overflow retry budgets as fractions of the overflowing request's estimated tokens (attempt 1, 2, 3).
 pub const OVERFLOW_RETRY_BUDGET_FRACTIONS: [f64; 3] = [0.60, 0.40, 0.25];
+/// Placeholder left when an older tool-result image is stripped to free context.
+pub const IMAGE_REMOVED_PLACEHOLDER: &str = "[image removed to free context]";
 /// User message inserted when compaction would otherwise leave no user query.
 pub const SYNTHETIC_USER_AFTER_COMPACT: &str =
     "[Continued after compaction] Please continue the current task with the tool results below.";
@@ -98,7 +105,8 @@ impl EstimateState {
     }
 
     /// Prompt budget for the next request (window − output − 15%).
-    /// `overflow_attempt` 0 = full budget; 1..=3 = 60% / 40% / 25% of that budget.
+    /// `overflow_attempt` 0 = full budget; 1..=3 = 60% / 40% / 25% of that *window* budget
+    /// (used only for pre-send compaction). Overflow *retries* use [`Self::retry_budget`].
     pub fn prompt_budget(&self, overflow_attempt: u32) -> u64 {
         let base = token_budget(self.learned_window, MAX_OUTPUT_TOKENS);
         if overflow_attempt == 0 {
@@ -106,6 +114,18 @@ impl EstimateState {
         }
         let idx = (overflow_attempt as usize - 1).min(OVERFLOW_RETRY_BUDGET_FRACTIONS.len() - 1);
         ((base as f64) * OVERFLOW_RETRY_BUDGET_FRACTIONS[idx]).floor() as u64
+    }
+
+    /// Overflow-retry budget: `fraction` of the overflowing request's estimated tokens,
+    /// capped by the normal window budget so we never aim above what the server accepts.
+    pub fn retry_budget(&self, overflowing_tokens: u64, attempt: u32) -> u64 {
+        let window = self.prompt_budget(0);
+        if attempt == 0 || overflowing_tokens == 0 {
+            return window;
+        }
+        let idx = (attempt as usize - 1).min(OVERFLOW_RETRY_BUDGET_FRACTIONS.len() - 1);
+        let sized = ((overflowing_tokens as f64) * OVERFLOW_RETRY_BUDGET_FRACTIONS[idx]).floor() as u64;
+        sized.min(window).max(256.min(window))
     }
 }
 
@@ -156,9 +176,91 @@ pub fn request_char_count(system: &str, tools: Option<&Value>, history: &[Value]
     chars
 }
 
+/// Base64 payload length (characters) of *image* parts in history, including `tool_images`.
+/// PDFs / file parts are ignored here (they have their own media-byte budget).
+pub fn image_base64_chars(history: &[Value]) -> usize {
+    history.iter().map(image_base64_in_message).sum()
+}
+
+fn image_base64_in_message(message: &Value) -> usize {
+    let mut n = 0usize;
+    if let Some(images) = message.get("tool_images").and_then(Value::as_array) {
+        n = n.saturating_add(images.iter().map(image_part_base64_len).sum());
+    }
+    if let Some(content) = message.get("content") {
+        n = n.saturating_add(image_base64_in_content(content));
+    }
+    n
+}
+
+fn image_base64_in_content(content: &Value) -> usize {
+    match content {
+        Value::Array(blocks) => blocks
+            .iter()
+            .map(|block| {
+                let mut n = image_part_base64_len(block);
+                // Anthropic tool_result content may nest image blocks.
+                if block.get("type").and_then(Value::as_str) == Some("tool_result")
+                    && let Some(inner) = block.get("content")
+                {
+                    n = n.saturating_add(image_base64_in_content(inner));
+                }
+                n
+            })
+            .sum(),
+        _ => 0,
+    }
+}
+
+fn image_part_base64_len(part: &Value) -> usize {
+    let kind = part.get("type").and_then(Value::as_str).unwrap_or("");
+    // OpenAI Chat Completions / Responses image parts.
+    if matches!(kind, "image_url" | "input_image") || part.get("image_url").is_some() {
+        let url = part
+            .pointer("/image_url/url")
+            .and_then(Value::as_str)
+            .or_else(|| part.get("image_url").and_then(Value::as_str))
+            .or_else(|| part.get("url").and_then(Value::as_str));
+        if let Some(url) = url {
+            return image_data_uri_payload_len(url);
+        }
+    }
+    // Anthropic image block: { type: "image", source: { type: "base64", data } }.
+    if kind == "image" {
+        if let Some(data) = part.pointer("/source/data").and_then(Value::as_str) {
+            return data.len();
+        }
+        if let Some(url) = part.pointer("/source/url").and_then(Value::as_str) {
+            return image_data_uri_payload_len(url);
+        }
+    }
+    0
+}
+
+fn image_data_uri_payload_len(s: &str) -> usize {
+    let Some(rest) = s.strip_prefix("data:") else {
+        return 0;
+    };
+    let Some((meta, data)) = rest.split_once(";base64,") else {
+        return 0;
+    };
+    // Only image/* data URIs — not application/pdf file payloads.
+    if meta.starts_with("image/") {
+        data.len()
+    } else {
+        0
+    }
+}
+
 /// Estimate tokens for system + tools + history with the running ratio.
+/// Image base64 is estimated at [`IMAGE_CHARS_PER_TOKEN`] so vision payloads are not undercounted.
 pub fn estimate_request_tokens(system: &str, tools: Option<&Value>, history: &[Value], state: &EstimateState) -> u64 {
-    estimate_tokens_with(request_char_count(system, tools, history), state.chars_per_token)
+    let total_chars = request_char_count(system, tools, history);
+    let image_chars = image_base64_chars(history).min(total_chars);
+    let text_chars = total_chars.saturating_sub(image_chars);
+    let text_tokens = estimate_tokens_with(text_chars, state.chars_per_token);
+    let image_tokens = estimate_tokens_with(image_chars, IMAGE_CHARS_PER_TOKEN);
+    text_tokens.saturating_add(image_tokens)
 }
 
 /// Parse `N` from overflow text like `prompt exceeds the 131072-token context`.
@@ -283,6 +385,84 @@ fn set_string_content(slot: &mut Value, text: String) -> bool {
     }
     *slot = Value::String(text);
     true
+}
+
+/// Replace images in tool results older than the last `keep_turns` turns with a short placeholder.
+/// Runs before dropping messages so vision payloads free budget first.
+/// `keep_turns == 0` strips images from every message (overflow emergency).
+pub fn stub_old_tool_images(history: &mut [Value], keep_turns: usize) -> bool {
+    let bounds = turn_bounds(history);
+    let turn_count = bounds.len().saturating_sub(1);
+    let cut = if keep_turns == 0 {
+        history.len()
+    } else if turn_count <= keep_turns {
+        return false;
+    } else {
+        bounds[turn_count.saturating_sub(keep_turns)]
+    };
+    let mut changed = false;
+    for (index, message) in history.iter_mut().enumerate() {
+        if index >= cut {
+            break;
+        }
+        changed |= strip_images_in_message(message);
+    }
+    changed
+}
+
+fn strip_images_in_message(message: &mut Value) -> bool {
+    let mut changed = false;
+    if let Some(obj) = message.as_object_mut() {
+        if obj.remove("tool_images").is_some() {
+            changed = true;
+            // Note beside the text so the model knows a picture was dropped.
+            if let Some(Value::String(content)) = obj.get_mut("content") {
+                if !content.contains(IMAGE_REMOVED_PLACEHOLDER) {
+                    if content.is_empty() {
+                        *content = IMAGE_REMOVED_PLACEHOLDER.to_string();
+                    } else {
+                        content.push('\n');
+                        content.push_str(IMAGE_REMOVED_PLACEHOLDER);
+                    }
+                    changed = true;
+                }
+            } else if !obj.contains_key("content") {
+                obj.insert("content".into(), Value::String(IMAGE_REMOVED_PLACEHOLDER.to_string()));
+                changed = true;
+            }
+        }
+        if let Some(content) = obj.get_mut("content") {
+            changed |= strip_images_in_content(content);
+        }
+    }
+    changed
+}
+
+fn strip_images_in_content(content: &mut Value) -> bool {
+    match content {
+        Value::Array(blocks) => {
+            let mut changed = false;
+            let mut i = 0;
+            while i < blocks.len() {
+                let is_image = matches!(
+                    blocks[i].get("type").and_then(Value::as_str),
+                    Some("image_url" | "image" | "input_image")
+                ) || blocks[i].get("image_url").is_some()
+                    || blocks[i].pointer("/source/type").and_then(Value::as_str) == Some("base64");
+                if is_image {
+                    blocks[i] = json!({"type": "text", "text": IMAGE_REMOVED_PLACEHOLDER});
+                    changed = true;
+                } else if blocks[i].get("type").and_then(Value::as_str) == Some("tool_result") {
+                    if let Some(inner) = blocks[i].get_mut("content") {
+                        changed |= strip_images_in_content(inner);
+                    }
+                }
+                i += 1;
+            }
+            changed
+        }
+        _ => false,
+    }
 }
 
 /// Replace tool outputs older than the last `keep_turns` turns with short stubs.
@@ -639,8 +819,10 @@ pub fn hard_truncate_keep_latest(history: &mut Vec<Value>) -> bool {
 /// Aggressively shrink for an overflow retry that did not get smaller on its own.
 pub fn force_shrink_for_retry(history: &mut Vec<Value>, max_tool_chars: usize) -> bool {
     let mut changed = false;
+    changed |= stub_old_tool_images(history, 1);
     changed |= truncate_oversized_tool_results(history, max_tool_chars);
     changed |= stub_old_tool_results(history, 1);
+    changed |= stub_old_tool_images(history, 0);
     changed |= hard_truncate_keep_latest(history);
     changed |= truncate_oversized_tool_results(history, max_tool_chars.min(500).max(200));
     changed |= ensure_chat_shape(history);
@@ -700,6 +882,14 @@ pub fn compact_to_budget(
     let under = |history: &[Value]| estimate_request_tokens(system, tools, history, state) <= budget;
     if !force && under(history) {
         return outcome;
+    }
+    // Drop older tool-result images before stubbing or dropping whole turns.
+    if stub_old_tool_images(history, keep) {
+        outcome.changed = true;
+        outcome.stubbed = true;
+        if !force && under(history) {
+            return outcome;
+        }
     }
     if stub_old_tool_results(history, keep) {
         outcome.changed = true;
@@ -915,6 +1105,32 @@ mod tests {
         assert_eq!(state.prompt_budget(3), ((full as f64) * 0.25).floor() as u64);
         assert!(state.prompt_budget(1) > state.prompt_budget(2));
         assert!(state.prompt_budget(2) > state.prompt_budget(3));
+        // Retry budgets track the overflowing request size, not only the window.
+        let overflowing = 20_000u64;
+        assert_eq!(state.retry_budget(overflowing, 1), ((overflowing as f64) * 0.60).floor() as u64);
+        assert_eq!(state.retry_budget(overflowing, 2), ((overflowing as f64) * 0.40).floor() as u64);
+        assert_eq!(state.retry_budget(overflowing, 3), ((overflowing as f64) * 0.25).floor() as u64);
+        assert!(state.retry_budget(overflowing, 1) > state.retry_budget(overflowing, 2));
+        assert!(state.retry_budget(overflowing, 2) > state.retry_budget(overflowing, 3));
+        // Never aim above the window budget.
+        assert!(state.retry_budget(full.saturating_mul(4), 1) <= full);
+    }
+
+    #[test]
+    fn image_base64_in_tool_results_raises_the_estimate() {
+        let state = EstimateState::default();
+        let b64 = format!("data:image/png;base64,{}", "A".repeat(40_000));
+        let (a, mut t) = tool_msg("c1", "capture_view", "ok");
+        t["tool_images"] = json!([{"type": "image_url", "image_url": {"url": b64}}]);
+        let history = vec![json!({"role": "user", "content": "shot"}), a, t];
+        let with_images = estimate_request_tokens("sys", None, &history, &state);
+        let mut stripped = history.clone();
+        assert!(stub_old_tool_images(&mut stripped, 0));
+        assert!(stripped[2].get("tool_images").is_none());
+        assert!(stripped[2]["content"].as_str().unwrap().contains(IMAGE_REMOVED_PLACEHOLDER));
+        let without = estimate_request_tokens("sys", None, &stripped, &state);
+        assert!(with_images > without + 1_000, "with={with_images} without={without}");
+        assert!(image_base64_chars(&history) >= 40_000);
     }
 
     #[test]

@@ -163,6 +163,11 @@ pub enum Event {
     OfferNewChat {
         message: String,
     },
+    /// A visible transcript notice (banner), not model thought text.
+    Notice {
+        text: String,
+        error: bool,
+    },
     /// It ended; its last error output.
     Exited {
         tail: Vec<String>,

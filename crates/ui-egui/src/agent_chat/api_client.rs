@@ -1218,7 +1218,9 @@ impl Worker {
     }
 
     /// Shrink history so the next request stays under the context budget.
-    /// `overflow_attempt` 0 = normal; 1..=3 = 60%/40%/25% budgets with a forced shrink.
+    /// `overflow_attempt` 0 = normal; 1..=3 = window-budget fractions with a forced shrink.
+    /// Overflow *retries* after a server rejection use [`Self::compact_for_overflow_retry`] instead
+    /// (fractions of the overflowing request size, plus image stubbing).
     fn compact_before_request(&mut self, aggressive: bool, overflow_attempt: u32) -> bool {
         let tools = self.tools_value();
         let budget = self.estimate.prompt_budget(overflow_attempt);
@@ -1250,46 +1252,79 @@ impl Worker {
         changed
     }
 
-    /// Emit the visible compaction note (always a thought line in the chat).
+    /// Emit the visible compaction note as a transcript banner (not folded thought text).
     fn emit_compacted_note(&self) {
-        self.emit(Event::Text {
-            thought: true,
+        self.emit(Event::Notice {
             text: tr!("ui.agent_chat_compacted").to_owned(),
+            error: false,
         });
     }
 
     /// Overflow / invalid_prompt repair: compact at this attempt, force a smaller body, show the note.
+    /// Retry budgets are fractions of the *overflowing request's* estimated tokens (60%/40%/25%),
+    /// not of the window budget alone.
     fn compact_for_overflow_retry(&mut self, attempt: u32) -> bool {
         let tools = self.tools_value();
-        let before = self.last_request_chars.max(super::compact::request_char_count(
+        let before_chars = self.last_request_chars.max(super::compact::request_char_count(
             &self.note,
             tools.as_ref(),
             &self.history,
         ));
-        let mut changed = self.compact_before_request(true, attempt);
-        let mut after = super::compact::request_char_count(&self.note, tools.as_ref(), &self.history);
+        let before_tokens = super::compact::estimate_request_tokens(&self.note, tools.as_ref(), &self.history, &self.estimate);
+        let budget = self.estimate.retry_budget(before_tokens, attempt);
+        // Strip images in older tool results first — they dominate vision-token estimates.
+        let mut changed = super::compact::stub_old_tool_images(&mut self.history, if attempt >= 2 { 0 } else { 1 });
+        let outcome = super::compact::compact_to_budget(
+            &self.note,
+            tools.as_ref(),
+            &mut self.history,
+            budget,
+            &self.estimate,
+            true,
+            true,
+        );
+        changed |= outcome.changed;
+        if attempt > 0 {
+            let max_tool = match attempt {
+                1 => 1_200,
+                2 => 400,
+                _ => 120,
+            };
+            changed |= super::compact::force_shrink_for_retry(&mut self.history, max_tool);
+        }
+        if super::compact::ensure_chat_shape(&mut self.history) {
+            changed = true;
+        }
+        if changed && self.cfg.protocol == Protocol::Anthropic {
+            drop_thinking(&mut self.history);
+        }
+        let mut after_chars = super::compact::request_char_count(&self.note, tools.as_ref(), &self.history);
+        let mut after_tokens = super::compact::estimate_request_tokens(&self.note, tools.as_ref(), &self.history, &self.estimate);
         // Each retry must be measurably smaller than the overflowing request.
-        if after >= before {
+        if after_chars >= before_chars || after_tokens >= before_tokens {
             let max_tool = match attempt {
                 1 => 600,
                 2 => 200,
                 _ => 80,
             };
+            changed |= super::compact::stub_old_tool_images(&mut self.history, 0);
             changed |= super::compact::force_shrink_for_retry(&mut self.history, max_tool);
-            after = super::compact::request_char_count(&self.note, tools.as_ref(), &self.history);
+            after_chars = super::compact::request_char_count(&self.note, tools.as_ref(), &self.history);
+            after_tokens = super::compact::estimate_request_tokens(&self.note, tools.as_ref(), &self.history, &self.estimate);
         }
-        if after >= before || attempt >= 3 {
+        if after_chars >= before_chars || after_tokens >= before_tokens || attempt >= 3 {
             changed |= super::compact::emergency_shrink(&mut self.history);
-            after = super::compact::request_char_count(&self.note, tools.as_ref(), &self.history);
+            after_chars = super::compact::request_char_count(&self.note, tools.as_ref(), &self.history);
+            after_tokens = super::compact::estimate_request_tokens(&self.note, tools.as_ref(), &self.history, &self.estimate);
         }
         let _ = super::compact::ensure_chat_shape(&mut self.history);
         log::info!(
-            "assistant: overflow retry {attempt}: chars {before} → {after} (changed={changed}, has_user={})",
+            "assistant: overflow retry {attempt}: chars {before_chars} → {after_chars}, tokens ~{before_tokens} → ~{after_tokens} (budget={budget}, changed={changed}, has_user={})",
             super::compact::has_user_query(&self.history)
         );
         self.emit_compacted_note();
         self.record_request_size();
-        changed || after < before
+        changed || after_chars < before_chars || after_tokens < before_tokens
     }
 
     fn remember_usage(&mut self, usage: Option<Usage>) {
@@ -4851,7 +4886,7 @@ mod tests {
         let events = wait_for_turn(&mut b);
         assert!(!events.iter().any(|e| matches!(e, Event::Error(_) | Event::OfferNewChat { .. })), "{events:?}");
         let note = tr!("ui.agent_chat_compacted");
-        assert!(events.iter().any(|e| matches!(e, Event::Text { thought: true, text } if text == note)), "{events:?}");
+        assert!(events.iter().any(|e| matches!(e, Event::Notice { text, error: false, .. } if text == note)), "{events:?}");
         assert!(matches!(events.last(), Some(Event::TurnEnded { reason }) if reason.is_empty()), "{events:?}");
         let asked: Vec<String> = seen.lock().unwrap().last().unwrap()["messages"]
             .as_array()
@@ -7351,7 +7386,7 @@ mod tests {
         assert!(!events.iter().any(|e| matches!(e, Event::Error(_) | Event::OfferNewChat { .. })), "{events:?}");
         let note = tr!("ui.agent_chat_compacted");
         assert!(
-            events.iter().any(|e| matches!(e, Event::Text { thought: true, text } if text == note)),
+            events.iter().any(|e| matches!(e, Event::Notice { text, error: false, .. } if text == note)),
             "expected compacted note when trimming tool-heavy history: {events:?}"
         );
         assert!(matches!(events.last(), Some(Event::TurnEnded { reason }) if reason.is_empty()), "{events:?}");
@@ -7422,7 +7457,7 @@ mod tests {
         let events = wait_for_turn(&mut b);
         assert!(!events.iter().any(|e| matches!(e, Event::Error(_) | Event::OfferNewChat { .. })), "{events:?}");
         let note = tr!("ui.agent_chat_compacted");
-        assert!(events.iter().any(|e| matches!(e, Event::Text { thought: true, text } if text == note)), "{events:?}");
+        assert!(events.iter().any(|e| matches!(e, Event::Notice { text, error: false, .. } if text == note)), "{events:?}");
         assert!(events.iter().any(|e| matches!(e, Event::Text { text, .. } if text == "recovered")), "{events:?}");
         assert!(attempts.load(Ordering::SeqCst) >= 2, "expected refuse then success");
         b.shutdown(true);
@@ -7494,7 +7529,7 @@ mod tests {
         let events = wait_for_turn(&mut b);
         assert!(events.iter().any(|e| matches!(e, Event::OfferNewChat { .. })), "{events:?}");
         let note = tr!("ui.agent_chat_compacted");
-        assert!(events.iter().any(|e| matches!(e, Event::Text { thought: true, text } if text == note)), "{events:?}");
+        assert!(events.iter().any(|e| matches!(e, Event::Notice { text, error: false, .. } if text == note)), "{events:?}");
         let sizes = bodies.lock().unwrap().clone();
         assert!(sizes.len() >= 3, "expected several overflow attempts, got {sizes:?}");
         // First retry must shrink; later retries must not grow (may already be minimal).

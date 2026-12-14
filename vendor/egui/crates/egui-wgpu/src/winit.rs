@@ -158,6 +158,15 @@ impl Painter {
             .configure(&render_state.device, &surf_config);
     }
 
+    /// SolidCraft: mark the viewport surface for recreation on the next paint (e.g. after a
+    /// GLES adapter-context lock panic was caught). Skips the current frame safely.
+    pub fn request_surface_recreate(&mut self, viewport_id: ViewportId) {
+        if let Some(surface_state) = self.surfaces.get_mut(&viewport_id) {
+            surface_state.needs_recreate = true;
+        }
+        self.context.request_repaint_of(viewport_id);
+    }
+
     /// Drop the existing [`wgpu::Surface`] for `viewport_id` and create a fresh one for the
     /// given window via [`wgpu::Instance::create_surface`], then configure it.
     ///
@@ -524,7 +533,42 @@ impl Painter {
         window: &Arc<winit::window::Window>,
     ) -> f32 {
         profiling::function_scope!();
+        // SolidCraft: wgpu-hal GLES can panic with "Could not lock adapter context" (deadlock /
+        // timeout). Catch it, skip this frame, and recreate the surface so the app recovers
+        // without a force-stop.
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.paint_and_update_textures_inner(
+                viewport_id,
+                pixels_per_point,
+                clear_color,
+                clipped_primitives,
+                textures_delta,
+                capture_data,
+                window,
+            )
+        })) {
+            Ok(vsync) => vsync,
+            Err(_) => {
+                log::error!(
+                    "egui-wgpu: paint panicked (often GLES adapter-context lock); skipping frame and recreating surface for {viewport_id:?}"
+                );
+                self.request_surface_recreate(viewport_id);
+                0.0
+            }
+        }
+    }
 
+    #[expect(clippy::too_many_arguments)]
+    fn paint_and_update_textures_inner(
+        &mut self,
+        viewport_id: ViewportId,
+        pixels_per_point: f32,
+        clear_color: [f32; 4],
+        clipped_primitives: &[epaint::ClippedPrimitive],
+        textures_delta: &mut epaint::textures::TexturesDelta,
+        capture_data: Vec<egui::ScreenshotCallback>,
+        window: &Arc<winit::window::Window>,
+    ) -> f32 {
         /// Guard to ensure that commands are always submitted to the renderer queue
         /// so that calls to [`write_buffer()`](https://docs.rs/wgpu/latest/wgpu/struct.Queue.html#method.write_buffer)
         /// are completed even if we take a codepath which doesn't submit commands and avoids
