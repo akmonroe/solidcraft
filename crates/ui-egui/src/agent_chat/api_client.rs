@@ -14,6 +14,8 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
 
 use serde_json::{Map, Value, json};
+#[cfg(target_arch = "wasm32")]
+use wasm_bindgen::JsCast;
 
 use super::MODEL_LIST_CAP;
 use super::acp::ModelInfo;
@@ -1552,7 +1554,24 @@ impl Worker {
 
     #[cfg(target_arch = "wasm32")]
     async fn wasm_yield() {
-        let promise = js_sys::Promise::resolve(&wasm_bindgen::JsValue::UNDEFINED);
+        // A resolved Promise only queues a microtask and starves egui frames / control replies
+        // after Connect. setTimeout(0) yields to the browser macrotask queue so the window can
+        // paint and `solidcraft.request` can complete.
+        let promise = js_sys::Promise::new(&mut |resolve, _reject| {
+            let resolve_ok = resolve.clone();
+            let cb = wasm_bindgen::closure::Closure::once_into_js(move || {
+                let _ = resolve_ok.call0(&wasm_bindgen::JsValue::UNDEFINED);
+            });
+            let global = js_sys::global();
+            let set_timeout = js_sys::Reflect::get(&global, &wasm_bindgen::JsValue::from_str("setTimeout"))
+                .ok()
+                .and_then(|v| v.dyn_into::<js_sys::Function>().ok());
+            if let Some(set_timeout) = set_timeout {
+                let _ = set_timeout.call2(&global, &cb, &wasm_bindgen::JsValue::from(0));
+            } else {
+                let _ = resolve.call0(&wasm_bindgen::JsValue::UNDEFINED);
+            }
+        });
         let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
     }
 
