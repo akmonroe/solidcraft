@@ -749,8 +749,10 @@ pub(crate) fn shield(app: &SolveApp, ctx: &egui::Context) {
         .interactable(app.toolbar_custom.app_bar_customizing)
         .show(ctx, |ui| {
             let (_, response) = ui.allocate_exact_size(below.size(), Sense::CLICK | Sense::DRAG);
-            if response.clicked() {
+            // Scrim tap exits customize like Escape / Cancel — never fall through to the design.
+            if response.clicked() || response.drag_started() {
                 response.surrender_focus();
+                ui.ctx().data_mut(|d| d.insert_temp(Id::unique("sc_appbar_edit_scrim_close"), true));
             }
             let t = solidcraft_theme::Tokens::get();
             ui.painter().rect_filled(below, 0, t.overlay.lerp_to_gamma(t.figure_shadow, 0.85).to_opaque().gamma_multiply(0.7 * fade));
@@ -758,6 +760,10 @@ pub(crate) fn shield(app: &SolveApp, ctx: &egui::Context) {
 }
 pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context) {
     cancel_or_exit(app, ctx);
+    if ctx.data_mut(|d| d.remove_temp::<bool>(Id::unique("sc_appbar_edit_scrim_close"))).unwrap_or(false) {
+        app.toolbar_custom.app_bar_customizing = false;
+        ctx.request_repaint();
+    }
     if !app.toolbar_custom.app_bar_customizing {
         ctx.data_mut(|d| {
             d.remove::<Drag>(drag_key());

@@ -51,18 +51,15 @@ pub fn resolve_agent_base(base: &str) -> Result<String, String> {
 
 fn url_allowed(url: &str) -> bool {
     let lower = url.to_ascii_lowercase();
-    if lower.starts_with("https://") {
-        return true;
-    }
-    if !lower.starts_with("http://") {
-        return false;
-    }
-    page_origin().ok().is_some_and(|origin| url.starts_with(&origin) || url.starts_with(&format!("{origin}/")))
+    // HTTPS always. Cleartext HTTP is allowed when the page and the LLM server cooperate:
+    // the browser still enforces CORS (and blocks mixed content from an HTTPS page to HTTP).
+    // Serve SolidCraft over HTTP on the LAN, or put an HTTPS reverse-proxy in front of /v1.
+    lower.starts_with("https://") || lower.starts_with("http://")
 }
 
 async fn fetch_bytes(r: &HttpRequest) -> Result<(u16, Vec<u8>, String), String> {
     if !url_allowed(&r.url) {
-        return Err("only HTTPS or same-origin HTTP is allowed".into());
+        return Err("only HTTP(S) agent URLs are allowed".into());
     }
     let window = web_sys::window().ok_or("no window")?;
     let headers = web_sys::Headers::new().map_err(err)?;
@@ -91,7 +88,7 @@ async fn fetch_bytes(r: &HttpRequest) -> Result<(u16, Vec<u8>, String), String> 
 
 async fn fetch_sse(r: &HttpRequest, on_line: &mut dyn FnMut(&str) -> bool) -> Result<HttpStreamResponse, String> {
     if !url_allowed(&r.url) {
-        return Err("only HTTPS or same-origin HTTP is allowed".into());
+        return Err("only HTTP(S) agent URLs are allowed".into());
     }
     let window = web_sys::window().ok_or("no window")?;
     let headers = web_sys::Headers::new().map_err(err)?;
@@ -195,36 +192,69 @@ pub fn failed_tool_store() -> Arc<dyn FailedToolStore> {
 }
 
 /// Seed a same-origin OpenAI-compatible agent when none is configured yet.
+/// `override_base` (from `?agent_base=…`) wins over same-origin `/v1`.
 pub fn seed_default_agents(solve: &mut SolveApp) {
-    if !solve.preferences.agents.is_empty() {
-        return;
-    }
-    let base = match resolve_agent_base("/v1") {
-        Ok(url) => url,
-        Err(e) => {
-            log::warn!("web: could not resolve the local agent URL: {e}");
-            "/v1".into()
+    seed_default_agents_with_base(solve, None);
+}
+
+/// Like [`seed_default_agents`], optionally forcing the agent base URL (LAN OpenAI-compatible server).
+pub fn seed_default_agents_with_base(solve: &mut SolveApp, override_base: Option<&str>) {
+    if solve.preferences.agents.is_empty() {
+        let base = match override_base.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(url) => match resolve_agent_base(url) {
+                Ok(url) => url,
+                Err(e) => {
+                    log::warn!("web: could not resolve ?agent_base={url}: {e}");
+                    url.to_string()
+                }
+            },
+            None => match resolve_agent_base("/v1") {
+                Ok(url) => url,
+                Err(e) => {
+                    log::warn!("web: could not resolve the local agent URL: {e}");
+                    "/v1".into()
+                }
+            },
+        };
+        solve.preferences.agents.push(AgentConfig {
+            id: GTRPRO_WEB_ID.into(),
+            name: "SolidCraft helper".into(),
+            kind: Kind::Api,
+            base_url: base,
+            model: "flash-next".into(),
+            key: false,
+            allow_insecure_http: true,
+            max_steps: solidcraft_ui_egui::agent_chat::agents::DEFAULT_MAX_STEPS,
+            ..Default::default()
+        });
+        if solve.preferences.agent_default.is_empty() {
+            solve.preferences.agent_default = GTRPRO_WEB_ID.into();
         }
+        if solve.preferences.agent_instructions.trim().is_empty() {
+            solve.preferences.agent_instructions = KID_INSTRUCTIONS.into();
+        }
+        solve.preferences.ai_features = true;
+        log::info!("web: seeded default AI assistant agent");
+    } else if let Some(url) = override_base.map(str::trim).filter(|s| !s.is_empty()) {
+        // Launch override retargets the default (or first) API agent without wiping other prefs.
+        apply_agent_base(solve, url);
+    }
+}
+
+/// Point the default OpenAI-compatible agent at `base` (absolute or `/v1`-style).
+pub fn apply_agent_base(solve: &mut SolveApp, base: &str) {
+    let Ok(url) = resolve_agent_base(base) else {
+        log::warn!("web: ignoring agent base {base:?}");
+        return;
     };
-    solve.preferences.agents.push(AgentConfig {
-        id: GTRPRO_WEB_ID.into(),
-        name: "SolidCraft helper".into(),
-        kind: Kind::Api,
-        base_url: base,
-        model: "flash-next".into(),
-        key: false,
-        allow_insecure_http: true,
-        max_steps: solidcraft_ui_egui::agent_chat::agents::DEFAULT_MAX_STEPS,
-        ..Default::default()
-    });
-    if solve.preferences.agent_default.is_empty() {
-        solve.preferences.agent_default = GTRPRO_WEB_ID.into();
+    let id = solve.preferences.agent_default.clone();
+    if let Some(agent) = solve.preferences.agents.iter_mut().find(|a| a.id == id).or_else(|| solve.preferences.agents.first_mut()) {
+        agent.base_url = url.clone();
+        agent.allow_insecure_http = url.starts_with("http://");
+        agent.kind = Kind::Api;
+        solve.preferences.ai_features = true;
+        log::info!("web: assistant base URL set to {url}");
     }
-    if solve.preferences.agent_instructions.trim().is_empty() {
-        solve.preferences.agent_instructions = KID_INSTRUCTIONS.into();
-    }
-    solve.preferences.ai_features = true;
-    log::info!("web: seeded default AI assistant agent");
 }
 
 /// Register the async fetch hooks the wasm API agent loop uses.
@@ -265,4 +295,5 @@ mod tests {
         let trimmed = "https://example.com/v1/".trim().trim_end_matches('/');
         assert_eq!(trimmed, "https://example.com/v1");
     }
+
 }

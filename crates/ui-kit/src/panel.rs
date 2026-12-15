@@ -1696,10 +1696,14 @@ impl<'a> Window<'a> {
                     result
                 });
             solidcraft_ui_registry::publish_rect("dialog:window", shown.response.rect);
-            // Backdrop tap and Escape (when this card allows it) dismiss like Cancel. Esc already
-            // consumed by keep_open_on_escape stays with the body; should_close then sees nothing.
+            // Backdrop tap dismisses like Cancel even when Esc is reserved (shortcut capture /
+            // keep_open_on_escape). Touch screens often report a tiny drag instead of a click, so
+            // drag_started counts too — same rule as phone drawer scrims. Escape still follows
+            // escape_closes via should_close when that flag is on.
             let (closed, action) = shown.inner;
-            if self.escape_closes && shown.should_close() {
+            let backdrop = shown.backdrop_response.clicked() || shown.backdrop_response.drag_started();
+            let dismiss = backdrop || (self.escape_closes && shown.should_close()) || shown.response.should_close();
+            if dismiss {
                 return (true, if action == super::Action::None { super::Action::Cancel } else { action });
             }
             return (closed, action);

@@ -1375,6 +1375,42 @@ fn escape_closes_a_window_unless_it_keeps_the_card_open() {
 }
 
 #[test]
+fn a_modal_backdrop_tap_cancels_even_when_escape_is_kept() {
+    let phone = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(360.0, 780.0));
+    let ctx = crate::test_support::context();
+    let mut closed = false;
+    let mut action = Action::None;
+    for frame in 0..5 {
+        let events = if frame == 4 {
+            let outside = egui::pos2(8.0, 8.0);
+            crate::test_support::pointer(outside, true)
+                .into_iter()
+                .chain(crate::test_support::pointer(outside, false))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        crate::test_support::raw_frame(
+            &ctx,
+            egui::RawInput { screen_rect: Some(phone), focused: true, events, ..Default::default() },
+            |ui| {
+                let (close, next) = Window::new(egui::Id::unique("modal_scrim"), "settings", "Preferences")
+                    .as_modal()
+                    .keep_open_on_escape()
+                    .actions("OK", "Cancel", None)
+                    .show(ui.ctx(), true, |ui| {
+                        text(ui, "A setting.", Text::Inline);
+                    });
+                closed = close;
+                action = next;
+            },
+        );
+    }
+    assert!(closed, "backdrop tap closes a modal even when Escape is reserved");
+    assert_eq!(action, Action::Cancel);
+}
+
+#[test]
 fn a_compact_windows_close_control_is_a_fingertip_and_escape_still_cancels() {
     let phone = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(360.0, 780.0));
     let ctx = crate::test_support::context();

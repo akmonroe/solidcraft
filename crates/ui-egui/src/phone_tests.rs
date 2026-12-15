@@ -419,6 +419,71 @@ fn prefs_closed_without_availability_error(h: &Harness) {
     }
 }
 
+/// Preferences on a phone: a tap on the modal scrim outside the card closes it the same way
+/// Cancel does, in portrait and landscape, and the event never reaches the chrome underneath
+/// (a tool on the phone bar must not start).
+#[test]
+fn preferences_closes_by_scrim_tap_on_a_phone() {
+    for size in [PORTRAIT, LANDSCAPE] {
+        let mut h = phone(size);
+        assert_eq!(h.call("ui.prefs", json!({"open": "General"}))["ok"], true);
+        h.frames(4);
+        assert!(h.app.prefs_window.shell.open, "Preferences opens at {size:?}");
+        let card = rect_of("dialog:window").or_else(|| rect_of("prefs:window")).expect("Preferences card");
+        let f = frame(&h);
+        // Prefer a point above the card; otherwise any domain corner that is not on the card.
+        let candidates = [
+            pos2(f.domain.center().x, (f.domain.top() + card.top()) * 0.5),
+            pos2(f.domain.right() - 4.0, f.domain.top() + 4.0),
+            pos2(f.domain.left() + 4.0, f.domain.top() + 4.0),
+            pos2(f.domain.right() - 4.0, f.domain.bottom() - 4.0),
+            pos2(f.domain.left() + 4.0, f.domain.bottom() - 4.0),
+        ];
+        let at = *candidates.iter().find(|p| f.domain.contains(**p) && !card.contains(**p)).expect("a scrim point outside the card");
+        h.step(&json!({"click": [at.x, at.y]})).unwrap();
+        h.frames(4);
+        assert!(!h.app.prefs_window.shell.open, "scrim tap closes Preferences at {size:?} (card={card:?} at={at:?})");
+        assert!(
+            h.app.dialog.is_none(),
+            "scrim tap must not fall through to start a tool under Preferences at {size:?}: {:?}",
+            h.app.dialog.as_ref().map(|d| format!("{:?}", d.kind))
+        );
+        prefs_closed_without_availability_error(&h);
+    }
+}
+
+/// Landscape QA: a tap on the dimmed region over the phone bar (outside the Preferences card)
+/// closes Preferences like Cancel and must not start Box. When the card covers the bar, a press
+/// there belongs to Preferences and still must not start a tool underneath.
+#[test]
+fn preferences_scrim_over_phone_bar_closes_and_starts_no_tool() {
+    let mut h = phone(LANDSCAPE);
+    assert_eq!(h.call("ui.prefs", json!({"open": "General"}))["ok"], true);
+    h.frames(6);
+    assert!(h.app.prefs_window.shell.open);
+    assert!(
+        crate::ui_kit::Container::modal_input_blocked(&h.ctx),
+        "Preferences on a phone must be a modal so the scrim owns input"
+    );
+    let card = rect_of("dialog:window").or_else(|| rect_of("prefs:window")).expect("Preferences card");
+    let box_tool = handle_at("phone:tool:solid.box").or_else(|| handle_at("toolbar:solid.box"));
+    let at = if let Some(at) = box_tool {
+        at
+    } else {
+        rect_of("phone:bar").expect("phone bar").center()
+    };
+    let on_card = card.contains(at);
+    h.step(&json!({"click": [at.x, at.y]})).unwrap();
+    h.frames(4);
+    if on_card {
+        assert!(h.app.dialog.is_none(), "a press on the Preferences card must not start Box underneath");
+    } else {
+        assert!(!h.app.prefs_window.shell.open, "scrim over the phone bar closes Preferences (at={at:?} card={card:?})");
+        assert!(h.app.dialog.is_none(), "Box must not start under the Preferences scrim");
+        prefs_closed_without_availability_error(&h);
+    }
+}
+
 /// Portrait phone with the production panel host (never prepared for docked panels): opening
 /// Preferences and closing with ×, Cancel, then Back must always dismiss the window and must not
 /// surface the host-environment availability failure that used to trap the dialog.

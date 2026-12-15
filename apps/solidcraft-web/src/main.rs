@@ -81,6 +81,8 @@ struct Launch {
     embed: bool,
     /// `?embed=editor` (#8517): an editing embed in a host page that keeps the files itself.
     editor: bool,
+    /// `?agent_base=http://host:port/v1`: point the OpenAI-compatible assistant at a LAN/server URL.
+    agent_base: Option<String>,
 }
 
 #[cfg(any(target_arch = "wasm32", test))]
@@ -93,6 +95,12 @@ impl Launch {
                 "open" if launch.open.is_none() => launch.open = Some(value.into_owned()),
                 "embed" if value == "editor" => launch.editor = true,
                 "embed" => embed = true,
+                "agent_base" if launch.agent_base.is_none() => {
+                    let v = value.into_owned();
+                    if !v.trim().is_empty() {
+                        launch.agent_base = Some(v);
+                    }
+                }
                 _ => {}
             }
         }
@@ -626,6 +634,34 @@ mod web {
                 log::warn!("settings: the browser's storage did not take them; they are saved again later");
                 self.prefs_writer = crate::PrefsWriter::default();
             }
+        }
+
+        /// The layout follows the window's size in CSS pixels every frame, as Android does: a
+        /// phone-sized (or short landscape) window gets the phone chrome; a wider one the desktop.
+        fn follow_window_size(&mut self, ctx: &egui::Context) {
+            use solidcraft_ui_egui::toolbar::HeaderLayout;
+            let window = ctx.viewport_rect().size() * ctx.zoom_factor();
+            let phone = solidcraft_ui_egui::phone::phone_sized(window.x, window.y);
+            // Soft keyboards on mobile browsers rarely report as insets here; keep false.
+            self.app.set_phone_layout(phone, false);
+            self.app.header = if phone { HeaderLayout::COMPACT } else { HeaderLayout::DESKTOP };
+        }
+
+        /// When the browser's WebGL/WebGPU device is lost, surface a reload hint comparable to
+        /// Android's GLES fallback note. Mid-session device recreate is not available on eframe web.
+        fn note_webgl_loss(&mut self, frame: &eframe::Frame) {
+            let Some(rs) = frame.wgpu_render_state() else { return };
+            if !solidcraft_ui_egui::gpu::window_device(rs).lost.is_lost() {
+                return;
+            }
+            let already = self.app.status.as_ref().is_some_and(|(text, _, err)| *err && text.contains("graphics device"));
+            if already {
+                return;
+            }
+            self.app.set_status(
+                "The browser's graphics device was lost. Reload the page; add ?webgl if WebGPU keeps failing.".into(),
+                true,
+            );
         }
 
         /// Settings another tab wrote replace this tab's, so this tab's own saves keep them
@@ -1545,11 +1581,14 @@ mod web {
     }
 
     impl eframe::App for Shell {
-        fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
             // First: what the browser did with the last right-click (#20011, #21229). A browser may
             // take a right-click for itself and open its own menu; the app then closes or skips
             // its own menu once.
             self.app.menu.browser_menu = self.mouse_buttons.borrow_mut().take_menu();
+            // Phone/touch layout follows the viewport, as Android's shell does.
+            self.follow_window_size(ctx);
+            self.note_webgl_loss(frame);
             // First: a language another tab chose fetches its font this frame.
             self.load_other_tabs_prefs();
             self.tick_font(ctx);
@@ -1833,7 +1872,7 @@ mod web {
                         if launch.persists() && let Some(p) = cc.storage.and_then(|s| solidcraft_ui_egui::prefs::stored(|k| s.get_string(&crate::channel::key(k)))) {
                             app.load_prefs(&p);
                         }
-                        crate::agent_net::seed_default_agents(&mut app);
+                        crate::agent_net::seed_default_agents_with_base(&mut app, launch.agent_base.as_deref());
                         let failed_store = app.services.failed_tool_log.clone();
                         app.agent_chat.attach_failed_tool_store(failed_store);
                         // Before any design opens: it may get its remembered views back (#23271).
@@ -2003,6 +2042,29 @@ mod tests {
         let viewer = Launch::parse("?embed=viewer&open=https://example.org/a.sc");
         assert!(viewer.embed && !viewer.editor, "any other value is the viewer embed, as before");
         assert!(!Launch::parse("?other=editor").editor);
+    }
+
+    #[test]
+    fn agent_base_query_points_the_assistant_at_a_lan_openai_server() {
+        let launch = Launch::parse("?agent_base=http%3A%2F%2F100.91.116.22%3A8000%2Fv1");
+        assert_eq!(launch.agent_base.as_deref(), Some("http://100.91.116.22:8000/v1"));
+        assert!(Launch::parse("?agent_base=").agent_base.is_none());
+        assert_eq!(Launch::parse("?agent_base=/v1&agent_base=second").agent_base.as_deref(), Some("/v1"));
+    }
+
+    /// Mirrors `agent_net::url_allowed` (wasm-only module): LAN cleartext HTTP is accepted at the
+    /// app gate; the browser still enforces CORS and mixed-content.
+    #[test]
+    fn http_and_https_agent_urls_are_allowed_at_the_web_gate() {
+        let allowed = |url: &str| {
+            let lower = url.to_ascii_lowercase();
+            lower.starts_with("https://") || lower.starts_with("http://")
+        };
+        assert!(allowed("https://api.example/v1/chat/completions"));
+        assert!(allowed("http://100.91.116.22:8000/v1/models"));
+        assert!(allowed("http://127.0.0.1:8000/v1/chat/completions"));
+        assert!(!allowed("ftp://example/v1"));
+        assert!(!allowed("file:///tmp/x"));
     }
 
     #[test]
