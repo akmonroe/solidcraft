@@ -1685,7 +1685,10 @@ impl<'a> Window<'a> {
         };
         // Leave a fingertip of margin so a narrow web/phone viewport (≈400 px) does not clip the
         // card's left edge when egui centres a modal that asked for the full content width.
-        let room = (dimension(ctx.content_rect().width()) - Tokens::get().space_8 * 2.0).max(0.0);
+        // Prefer the smaller of content and viewport so a mismatched canvas DPR cannot let the
+        // card grow wider than the visible points and slide off the left edge.
+        let view_w = dimension(ctx.content_rect().width()).min(dimension(ctx.viewport_rect().width()));
+        let room = (view_w - Tokens::get().space_8 * 2.0).max(0.0);
         let inner_width = (self.width.min(room) - frame.total_margin().sum().x).max(0.0);
         if modal {
             let shown = super::Container::new(ctx, super::Surface::Window)
@@ -1693,6 +1696,7 @@ impl<'a> Window<'a> {
                 .backdrop_color(Tokens::get().tab_on_fill_dark.gamma_multiply(0.35))
                 .frame(frame)
                 .show(ctx, |ui| {
+                    ui.set_min_width(inner_width);
                     ui.set_width(inner_width);
                     ui.set_max_width(inner_width);
                     let result = add(ui);

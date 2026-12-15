@@ -1085,32 +1085,58 @@ fn get_display_size(resize_observer_entries: &js_sys::Array) -> Result<(u32, u32
     let mut dpr = web_sys::window().unwrap().device_pixel_ratio();
 
     let entry: web_sys::ResizeObserverEntry = resize_observer_entries.at(0).dyn_into()?;
+    let content_size = || -> Option<(f64, f64)> {
+        if JsValue::from_str("contentBoxSize").js_in(entry.as_ref()) {
+            let content_box_size = entry.content_box_size();
+            let idx0 = content_box_size.at(0);
+            let size: web_sys::ResizeObserverSize = if idx0.is_undefined() {
+                JsValue::clone(content_box_size.as_ref()).dyn_into().ok()?
+            } else {
+                idx0.dyn_into().ok()?
+            };
+            Some((size.inline_size(), size.block_size()))
+        } else {
+            let content_rect = entry.content_rect();
+            Some((content_rect.width(), content_rect.height()))
+        }
+    };
+
     if JsValue::from_str("devicePixelContentBoxSize").js_in(entry.as_ref()) {
         // NOTE: Only this path gives the correct answer for most browsers.
         // Unfortunately this doesn't work perfectly everywhere.
         let size: web_sys::ResizeObserverSize =
             entry.device_pixel_content_box_size().at(0).dyn_into()?;
-        width = size.inline_size();
-        height = size.block_size();
-        dpr = 1.0; // no need to apply
-
-        if DEBUG_RESIZE {
-            // log::info!("devicePixelContentBoxSize {width}x{height}");
-        }
-    } else if JsValue::from_str("contentBoxSize").js_in(entry.as_ref()) {
-        let content_box_size = entry.content_box_size();
-        let idx0 = content_box_size.at(0);
-        if idx0.is_undefined() {
-            // legacy
-            let size = JsValue::clone(content_box_size.as_ref());
-            let size: web_sys::ResizeObserverSize = size.dyn_into()?;
-            width = size.inline_size();
-            height = size.block_size();
+        let device_w = size.inline_size();
+        let device_h = size.block_size();
+        // Playwright (and some mobile emulations) report `devicePixelRatio > 1` while
+        // `devicePixelContentBoxSize` still equals the CSS content box. Trusting that box
+        // leaves the canvas undersized: egui's point space shrinks by DPR, but touch/mouse
+        // positions stay in CSS pixels, so Preferences clips off the left edge and taps miss
+        // the modal / scrim / ×. When the device box matches the content box, apply DPR.
+        if dpr > 1.0 + f64::EPSILON
+            && let Some((content_w, content_h)) = content_size()
+            && (device_w - content_w).abs() < 1.5
+            && (device_h - content_h).abs() < 1.5
+        {
+            width = content_w;
+            height = content_h;
+            // keep `dpr` so we multiply below
+            if DEBUG_RESIZE {
+                log::info!(
+                    "devicePixelContentBoxSize matches content box at DPR {dpr}; scaling {width}x{height}"
+                );
+            }
         } else {
-            let size: web_sys::ResizeObserverSize = idx0.dyn_into()?;
-            width = size.inline_size();
-            height = size.block_size();
+            width = device_w;
+            height = device_h;
+            dpr = 1.0; // already in device pixels
+            if DEBUG_RESIZE {
+                log::info!("devicePixelContentBoxSize {width}x{height}");
+            }
         }
+    } else if let Some((content_w, content_h)) = content_size() {
+        width = content_w;
+        height = content_h;
         if DEBUG_RESIZE {
             log::info!("contentBoxSize {width}x{height}");
         }

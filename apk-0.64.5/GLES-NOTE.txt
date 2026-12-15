@@ -1,0 +1,6 @@
+First-launch wgpu-hal gles/device.rs:829 paint panic (Android upgrade):
+SolidCraft already treats this as DeviceLost (#4172): the lost callback marks the
+device, the app ends without tearing down GPU objects (NVIDIA swap-chain hang #9044),
+keeps unsaved work for recovery, and restarts — a second recent loss falls back to
+the software renderer (unless OOM). Quiet recovery after a single first-paint panic
+matches that path; no 0.64.5 change.
