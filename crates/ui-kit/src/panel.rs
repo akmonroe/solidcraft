@@ -1683,7 +1683,10 @@ impl<'a> Window<'a> {
         } else {
             Panel::card_frame(ctx)
         };
-        let inner_width = (self.width.min(dimension(ctx.content_rect().width())) - frame.total_margin().sum().x).max(0.0);
+        // Leave a fingertip of margin so a narrow web/phone viewport (≈400 px) does not clip the
+        // card's left edge when egui centres a modal that asked for the full content width.
+        let room = (dimension(ctx.content_rect().width()) - Tokens::get().space_8 * 2.0).max(0.0);
+        let inner_width = (self.width.min(room) - frame.total_margin().sum().x).max(0.0);
         if modal {
             let shown = super::Container::new(ctx, super::Surface::Window)
                 .modal(self.id)
@@ -1691,6 +1694,7 @@ impl<'a> Window<'a> {
                 .frame(frame)
                 .show(ctx, |ui| {
                     ui.set_width(inner_width);
+                    ui.set_max_width(inner_width);
                     let result = add(ui);
                     super::Container::finish_content(ui, frame);
                     result
@@ -1699,7 +1703,9 @@ impl<'a> Window<'a> {
             // Backdrop tap dismisses like Cancel even when Esc is reserved (shortcut capture /
             // keep_open_on_escape). Touch screens often report a tiny drag instead of a click, so
             // drag_started counts too — same rule as phone drawer scrims. Escape still follows
-            // escape_closes via should_close when that flag is on.
+            // escape_closes via should_close when that flag is on. Dismiss only on click /
+            // drag_started (not press-down): closing on down would let the matching up fall
+            // through to the chrome underneath (New Sketch, phone tools).
             let (closed, action) = shown.inner;
             let backdrop = shown.backdrop_response.clicked() || shown.backdrop_response.drag_started();
             let dismiss = backdrop || (self.escape_closes && shown.should_close()) || shown.response.should_close();

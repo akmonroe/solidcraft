@@ -2224,11 +2224,12 @@ impl Worker {
             Ok(v) => v,
             Err(e) => return ToolOutput::plain(e, true),
         };
-        let png = match std::fs::read(&path) {
+        // vfs so wasm reads the shot ui.render wrote into browser memory (std::fs has none).
+        let png = match solidcraft_engine::io::vfs::read(&path_s, 32 << 20) {
             Ok(b) => b,
             Err(e) => return ToolOutput::plain(format!("{path_s}: {e}"), true),
         };
-        let _ = std::fs::remove_file(&path);
+        let _ = solidcraft_engine::io::vfs::remove(&path_s);
         let png = match downscale_png_long_side(&png, CAPTURE_VIEW_LONG_SIDE) {
             Ok(b) => b,
             Err(e) => return ToolOutput::plain(e, true),

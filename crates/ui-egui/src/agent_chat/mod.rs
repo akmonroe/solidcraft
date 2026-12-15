@@ -1819,10 +1819,13 @@ pub(crate) fn find_cli() -> Option<std::path::PathBuf> {
 
 /// The agent's working folder: an empty folder of SolidCraft's own, so an agent's own file tools
 /// (where it has them) see nothing of the user's.
+///
+/// On wasm32 there is no OS temp dir (`std::env::temp_dir` panics with "no filesystem on this
+/// platform"); use [`solidcraft_io::vfs::temp_dir`] so Connect keeps paths in browser memory.
 fn working_dir() -> std::path::PathBuf {
     let d = solidcraft_engine::recovery::data_dir()
         .map(|d| d.join("agent-chat").join("work"))
-        .unwrap_or_else(|| std::env::temp_dir().join("solidcraft-agent-chat"));
+        .unwrap_or_else(|| solidcraft_engine::io::vfs::temp_dir().join("solidcraft-agent-chat"));
     #[cfg(not(target_arch = "wasm32"))]
     let _ = std::fs::create_dir_all(&d);
     d

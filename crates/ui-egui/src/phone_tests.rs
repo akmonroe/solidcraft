@@ -369,6 +369,24 @@ fn with_the_keyboard_up_the_assistant_drawer_uses_most_of_the_view() {
     assert_eq!(drawer.bottom(), f.view.bottom(), "drawer sits on the content bottom (above the IME inset)");
 }
 
+/// Closing the Assistant while the IME was up must put the tool bar back (history / rotate /
+/// resume must not keep seeing an empty bar from a sticky keyboard flag).
+#[test]
+fn closing_the_assistant_restores_the_tool_bar_after_the_keyboard() {
+    let mut h = phone_with_ai(PORTRAIT);
+    h.app.set_phone_layout(true, true);
+    click(&mut h, "phone:assistant");
+    settle(&mut h);
+    assert!(!frame(&h).bar.is_positive(), "bar yields to the IME while Assistant is open");
+    click(&mut h, "phone:assistant"); // toggle closed
+    settle(&mut h);
+    h.app.set_phone_layout(true, false);
+    h.frames(4);
+    let f = frame(&h);
+    assert!(f.bar.is_positive(), "tool bar returns once the IME is down: {f:?}");
+    assert!(handle_at("phone:more").is_some(), "More is on the restored bar");
+}
+
 /// Preferences on a phone: the × and Cancel are at least a fingertip, and both a tap on × and
 /// Escape (the system Back key) close the card. Portrait and landscape.
 #[test]
@@ -450,6 +468,52 @@ fn preferences_closes_by_scrim_tap_on_a_phone() {
         );
         prefs_closed_without_availability_error(&h);
     }
+}
+
+/// Web narrow QA (400×850): Preferences must fit inside the viewport and a pointer press outside
+/// the card (mouse down → short hold → up, then a touch tap) must close it without starting a tool.
+#[test]
+fn preferences_fits_and_scrim_closes_at_web_narrow_size() {
+    use egui::TouchPhase::{End, Start};
+    const NARROW: (f32, f32) = (400.0, 850.0);
+    let mut h = phone(NARROW);
+    assert_eq!(h.call("ui.prefs", json!({"open": "General"}))["ok"], true);
+    h.frames(6);
+    assert!(h.app.prefs_window.shell.open);
+    assert!(crate::ui_kit::Container::modal_input_blocked(&h.ctx), "narrow Preferences is a modal");
+    let card = rect_of("dialog:window").or_else(|| rect_of("prefs:window")).expect("Preferences card");
+    let view = h.ctx.content_rect();
+    assert!(card.left() >= view.left() - 0.5, "card is not clipped on the left: card={card:?} view={view:?}");
+    assert!(card.right() <= view.right() + 0.5, "card fits in the viewport width: card={card:?} view={view:?}");
+    let at = pos2(view.left() + 8.0, view.top() + 8.0);
+    assert!(!card.contains(at), "scrim point outside the card");
+    // Real pointer sequence: mouse down, a couple of frames, mouse up.
+    h.frame_with(vec![
+        egui::Event::PointerMoved(at),
+        egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+    ]);
+    h.frames(2);
+    h.frame_with(vec![
+        egui::Event::PointerMoved(at),
+        egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE },
+    ]);
+    h.frames(4);
+    assert!(!h.app.prefs_window.shell.open, "mouse scrim closes Preferences at 400×850 (card={card:?} at={at:?})");
+    assert!(h.app.dialog.is_none(), "mouse scrim must not start a tool underneath");
+    prefs_closed_without_availability_error(&h);
+
+    assert_eq!(h.call("ui.prefs", json!({"open": "General"}))["ok"], true);
+    h.frames(6);
+    let card = rect_of("dialog:window").or_else(|| rect_of("prefs:window")).expect("Preferences card");
+    let at = pos2(h.ctx.content_rect().left() + 8.0, h.ctx.content_rect().top() + 8.0);
+    assert!(!card.contains(at));
+    // Touch tap on the scrim (Start → End), as a narrow phone browser would send.
+    h.frame_with(touches(Some((at, Some(true))), &[(1, Start, at)]));
+    h.frame_with(touches(Some((at, Some(false))), &[(1, End, at)]));
+    h.frames(4);
+    assert!(!h.app.prefs_window.shell.open, "touch scrim closes Preferences at 400×850 (card={card:?} at={at:?})");
+    assert!(h.app.dialog.is_none(), "touch scrim must not start a tool underneath");
+    prefs_closed_without_availability_error(&h);
 }
 
 /// Landscape QA: a tap on the dimmed region over the phone bar (outside the Preferences card)

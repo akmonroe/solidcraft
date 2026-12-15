@@ -315,6 +315,9 @@ fn open(app: &mut SolveApp, drawer: Drawer) {
 pub(crate) fn close(app: &mut SolveApp) {
     if app.phone.open == Some(Drawer::Assistant) {
         app.agent_chat.open = false;
+        // The prompt had the IME; restore the tool bar as soon as the sheet closes so a lagging
+        // keyboard inset cannot leave the bar empty through history, rotate and resume.
+        app.phone.keyboard = false;
     }
     app.phone.open = None;
 }

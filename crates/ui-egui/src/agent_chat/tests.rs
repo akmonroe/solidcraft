@@ -1,6 +1,25 @@
 use super::*;
 use std::sync::mpsc::channel;
 
+/// Connect's working folder must never call `std::env::temp_dir` (panics on wasm32 with
+/// "no filesystem on this platform"). The fallback is [`solidcraft_io::vfs::temp_dir`].
+#[test]
+fn working_dir_fallback_is_vfs_temp_so_wasm_connect_cannot_panic() {
+    let got = working_dir();
+    let fallback = solidcraft_engine::io::vfs::temp_dir().join("solidcraft-agent-chat");
+    assert!(
+        got.ends_with(std::path::Path::new("agent-chat").join("work")) || got == fallback || got.ends_with("solidcraft-agent-chat"),
+        "working_dir must stay under data_dir or vfs::temp_dir, got {got:?} (fallback {fallback:?})"
+    );
+    #[cfg(target_arch = "wasm32")]
+    {
+        assert!(
+            got.starts_with(solidcraft_engine::io::vfs::BROWSER_TEMP) || got == fallback,
+            "on wasm, working_dir must live in browser vfs memory: {got:?}"
+        );
+    }
+}
+
 fn transcript_clipboard_harness(layout: crate::ui_kit::LayoutMode) -> crate::scenario::Harness {
     let mut h = narrow_chat();
     h.app.ui.layout = layout;

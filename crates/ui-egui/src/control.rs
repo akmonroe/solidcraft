@@ -2254,7 +2254,8 @@ fn render_model(session: &solidcraft_engine::Session, cam: &Camera, mut scene: s
     // What drew it (gpu, gpu-software or cpu), and the warning a CPU render carries.
     let mut reply = json!({"bytes": png.bytes.len(), "renderer": png.renderer, "warning": capture::warning(png.renderer)});
     if let Some(path) = q.path {
-        if let Err(e) = vfs::check(&path).and_then(|()| std::fs::write(&path, &png.bytes)) {
+        // Through vfs so wasm stores the shot in browser memory (std::fs panics or fails there).
+        if let Err(e) = vfs::check(&path).and_then(|()| vfs::write(&path, &png.bytes)) {
             return err(e);
         }
         reply["path"] = json!(path);
