@@ -774,15 +774,11 @@ impl<'a> Panel<'a> {
         self
     }
 
-    /// The lowest the card's outer edge may reach below `top`: the viewport's bottom, or for a
-    /// bottom sheet its whole height below `top`, so content that grew has room until the sheet
-    /// rises next frame.
-    fn bottom_limit(&self, top: f32, gap: f32) -> f32 {
-        let bottom = self.viewport.bottom() - gap;
-        match self.sheet {
-            Some(max) => top + max.min((bottom - self.viewport.top()).max(0.0)),
-            None => bottom,
-        }
+    /// The lowest the card's outer edge may reach below `top`: the viewport's bottom. A bottom
+    /// sheet pins there so its body scrolls inside that room; preferred sheet height still comes
+    /// from [`Self::bottom_sheet`] via [`sheet_height`].
+    fn bottom_limit(&self, _top: f32, gap: f32) -> f32 {
+        self.viewport.bottom() - gap
     }
 
     /// The edges the card meets the window or a docked surface at (a dialog in the left column):
@@ -808,6 +804,20 @@ impl<'a> Panel<'a> {
     pub fn grow_label(mut self, key: egui::Id) -> Self {
         self.grow_key = Some(key);
         self
+    }
+
+    /// Where a card with [`Self::grow_label`] publishes the card width its row of footer actions
+    /// needs in the current language (0 when it has no such row), for the host to widen it to.
+    pub fn actions_width_key(grow_key: egui::Id) -> egui::Id {
+        grow_key.with("actions_width")
+    }
+
+    /// Where a card with [`Self::grow_label`] publishes how much wider it must be for its
+    /// dropdowns to show their longest choice in full (negative: how much it could lose), each
+    /// frame they are drawn. The host that wants the card to widen for them takes the value
+    /// (removes it) before it opens the card, and adds it to the growth it gave last (#30979).
+    pub fn choice_shortfall_key(grow_key: egui::Id) -> egui::Id {
+        grow_key.with("choice_shortfall")
     }
 
     /// The footer's primary and closing actions when they are not OK and Cancel. An empty `ok`
@@ -836,6 +846,13 @@ impl<'a> Panel<'a> {
     pub fn body_height(mut self, height: Option<f32>) -> Self {
         self.body_height = height.filter(|h| h.is_finite() && *h > 0.0);
         self
+    }
+
+    /// How much taller the card with this `id` wanted to be on the last frame than it was: the
+    /// part of its body that scrolled out of sight. A card placed by its bottom edge is placed for
+    /// its whole height.
+    pub fn wanted_height(ctx: &egui::Context, id: egui::Id) -> f32 {
+        ctx.data(|d| d.get_temp::<f32>(id.with("body_wants"))).filter(|h| h.is_finite()).unwrap_or(0.0)
     }
 
     /// The scrolling body's height on the last frame, for a card the user resizes.
@@ -867,7 +884,10 @@ impl<'a> Panel<'a> {
         let y = match self.sheet {
             Some(max) => {
                 let bottom = viewport.bottom() - gap;
-                let height = sheet_height(ctx, self.id).unwrap_or(max).min(max);
+                let room = (bottom - viewport.top()).max(0.0);
+                // First frame prefers `max` so the model stays in view; measured height then
+                // grows the card upward only, never past the pinned bottom or the preferred max.
+                let height = sheet_height(ctx, self.id).unwrap_or(max).min(max).min(room);
                 (bottom - height).clamp(viewport.top(), bottom.max(viewport.top()))
             }
             None => self.anchor.y.clamp(viewport.top(), (viewport.bottom() - chrome).max(viewport.top())),
@@ -917,6 +937,9 @@ impl<'a> Panel<'a> {
         };
         // Keep drawing safe when even the header/footer cannot fit. egui clips the contents to
         // the remaining viewport; the normal small-height case still keeps both actions visible.
+        // Outer max is the sheet room (egui Window sizes are outer). The body scrolls inside
+        // once [`Self::feature`] reserves the real touch-tall footer; egui will not shrink a
+        // window that laid out past max_height.
         let window = super::Container::new(ctx, super::Surface::Feature)
             .window(self.title)
             .id(self.id)
@@ -930,7 +953,7 @@ impl<'a> Panel<'a> {
             .max_width(inner_width)
             .default_width(inner_width)
             .min_height(0.0)
-            .max_height((height - margin.sum().y).max(0.0))
+            .max_height(height.max(0.0))
             .scroll(false)
             .frame(frame)
             .default_height(0.0)
@@ -1046,7 +1069,30 @@ impl<'a> Panel<'a> {
             };
             let gap = super::Container::new(ui.ctx(), super::Surface::Feature).gap();
             let bottom = self.bottom_limit(self.bounded_anchor(ui.ctx()).y, gap) - self.frame.inner_margin.bottomf() - self.frame.stroke.width;
-            let footer_height = if top.is_some() { 0.0 } else { t.form_footer_height };
+            if let Some(key) = self.grow_key {
+                // Translated Cancel, Apply and Done wider than the card (#29323): the card width
+                // their one row needs is published beside the label growth, and the host widens
+                // the card to it. A card with its own left control or a pinned Apply keeps its width.
+                let needed = if top.is_none() && !pinned && left.is_none() {
+                    let chrome = (self.width - ui.available_width()).max(0.0);
+                    super::actions::footer_row_width(ui, self.ok, self.cancel, heading.apply_label) + chrome
+                } else {
+                    0.0
+                };
+                let key = Self::actions_width_key(key);
+                let previous = ui.ctx().data(|d| d.get_temp::<f32>(key)).unwrap_or(0.0);
+                // Only a change the host acts on draws the frame again: a row that fits the card
+                // as it is asks for no second pass.
+                if (needed.max(self.width) - previous.max(self.width)).abs() > 0.5 {
+                    ui.ctx().request_discard("dialog actions width");
+                }
+                ui.ctx().data_mut(|d| d.insert_temp(key, needed));
+            }
+            // Match [`super::actions::draw_footer`]: on a compact viewport the action band is at
+            // least a fingertip plus padding, or the body room is overstated and the card grows
+            // past a phone sheet's pinned bottom into the tool bar.
+            let touch = touch_target(ui.ctx());
+            let footer_height = if top.is_some() { 0.0 } else { t.form_footer_height.max(touch + t.space_10 * 2.0) };
             let diagram_height = diagram.as_ref().map_or(0.0, |(height, _)| *height);
             let gaps = if pinned { 2.0 } else { 1.0 };
             let fields_height = (bottom - ui.cursor().top() - footer_height - diagram_height - gaps * ui.spacing().item_spacing.y).max(0.0);
@@ -1057,6 +1103,7 @@ impl<'a> Panel<'a> {
             let fields_rect = egui::Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), fields_height));
             let state = if collapsed.as_deref().copied().unwrap_or(false) {
                 solidcraft_ui_registry::publish_count("dialog:body:content_height", 0.0);
+                ui.ctx().data_mut(|d| d.insert_temp(self.id.with("body_wants"), 0.0_f32));
                 ComputeStatus { text: None, busy: disabled, applying: disabled }
             } else {
                 ui.scope_builder(egui::UiBuilder::new().max_rect(fields_rect), |ui| {
@@ -1089,6 +1136,13 @@ impl<'a> Panel<'a> {
                         if self.body_height.is_none() { scroll.inner_rect.height().min(scroll.content_size.y) } else { scroll.inner_rect.height() };
                     ui.ctx().data_mut(|d| {
                         d.insert_temp(self.id.with("body_height"), shown);
+                        // Only what the room cut off: a body held to a set height or row count
+                        // hides the rest by design.
+                        let cap = match self.body_height {
+                            Some(height) => height,
+                            None => self.body_rows.map_or(f32::INFINITY, |rows| rows * t.control_height + t.space_12 * 2.0),
+                        };
+                        d.insert_temp(self.id.with("body_wants"), (scroll.content_size.y.min(cap) - shown).max(0.0));
                         let scrolls = scroll.content_size.y > scroll.inner_rect.height() + 0.5;
                         d.insert_temp(self.id.with("body_scrollbar"), scrolls.then_some(scroll.inner_rect));
                     });
@@ -1629,23 +1683,37 @@ impl<'a> Window<'a> {
         } else {
             Panel::card_frame(ctx)
         };
-        let inner_width = (self.width.min(dimension(ctx.content_rect().width())) - frame.total_margin().sum().x).max(0.0);
+        // Leave a fingertip of margin so a narrow web/phone viewport (≈400 px) does not clip the
+        // card's left edge when egui centres a modal that asked for the full content width.
+        // Prefer the smaller of content and viewport so a mismatched canvas DPR cannot let the
+        // card grow wider than the visible points and slide off the left edge.
+        let view_w = dimension(ctx.content_rect().width()).min(dimension(ctx.viewport_rect().width()));
+        let room = (view_w - Tokens::get().space_8 * 2.0).max(0.0);
+        let inner_width = (self.width.min(room) - frame.total_margin().sum().x).max(0.0);
         if modal {
             let shown = super::Container::new(ctx, super::Surface::Window)
                 .modal(self.id)
                 .backdrop_color(Tokens::get().tab_on_fill_dark.gamma_multiply(0.35))
                 .frame(frame)
                 .show(ctx, |ui| {
+                    ui.set_min_width(inner_width);
                     ui.set_width(inner_width);
+                    ui.set_max_width(inner_width);
                     let result = add(ui);
                     super::Container::finish_content(ui, frame);
                     result
                 });
             solidcraft_ui_registry::publish_rect("dialog:window", shown.response.rect);
-            // Backdrop tap and Escape (when this card allows it) dismiss like Cancel. Esc already
-            // consumed by keep_open_on_escape stays with the body; should_close then sees nothing.
+            // Backdrop tap dismisses like Cancel even when Esc is reserved (shortcut capture /
+            // keep_open_on_escape). Touch screens often report a tiny drag instead of a click, so
+            // drag_started counts too — same rule as phone drawer scrims. Escape still follows
+            // escape_closes via should_close when that flag is on. Dismiss only on click /
+            // drag_started (not press-down): closing on down would let the matching up fall
+            // through to the chrome underneath (New Sketch, phone tools).
             let (closed, action) = shown.inner;
-            if self.escape_closes && shown.should_close() {
+            let backdrop = shown.backdrop_response.clicked() || shown.backdrop_response.drag_started();
+            let dismiss = backdrop || (self.escape_closes && shown.should_close()) || shown.response.should_close();
+            if dismiss {
                 return (true, if action == super::Action::None { super::Action::Cancel } else { action });
             }
             return (closed, action);

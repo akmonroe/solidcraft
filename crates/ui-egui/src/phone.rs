@@ -315,6 +315,9 @@ fn open(app: &mut SolveApp, drawer: Drawer) {
 pub(crate) fn close(app: &mut SolveApp) {
     if app.phone.open == Some(Drawer::Assistant) {
         app.agent_chat.open = false;
+        // The prompt had the IME; restore the tool bar as soon as the sheet closes so a lagging
+        // keyboard inset cannot leave the bar empty through history, rotate and resume.
+        app.phone.keyboard = false;
     }
     app.phone.open = None;
 }
@@ -388,6 +391,17 @@ fn slide(ctx: &egui::Context, shown: Option<Drawer>, open: bool) -> f32 {
 /// The chrome over and around the view, after it has drawn: the tool bar, the edge buttons, and
 /// the drawer when one shows.
 pub(crate) fn chrome(app: &mut SolveApp, ui: &mut egui::Ui, frame: &Frame) {
+    // Preferences and other kit modals paint after this chrome each frame. While a modal layer is
+    // up from the previous frame, paint the bar for context but refuse presses so a tap on the
+    // dimmed scrim cannot start a tool (Box, …) underneath — the modal backdrop owns that event.
+    // Edge buttons and drawers use their own Areas, so they are skipped entirely while a modal is up.
+    let modal_up = ui.ctx().memory(|m| m.top_modal_layer().is_some()) || crate::ui_kit::Container::modal_input_blocked(ui.ctx());
+    if modal_up {
+        if frame.bar.is_positive() {
+            ui.add_enabled_ui(false, |ui| crate::toolbar::phone::bar(app, ui, frame));
+        }
+        return;
+    }
     if frame.bar.is_positive() {
         crate::toolbar::phone::bar(app, ui, frame);
     }

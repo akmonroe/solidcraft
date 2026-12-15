@@ -27,6 +27,7 @@ fn announced_file() -> Option<std::path::PathBuf> {
     solidcraft_engine::recovery::data_dir().map(|d| d.join("ai-apps-connected.json"))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn read_announced(path: &std::path::Path) -> Vec<String> {
     std::fs::read_to_string(path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
 }
@@ -108,20 +109,27 @@ pub fn tick(app: &mut SolveApp) {
     match rx.try_recv() {
         Ok(added) => {
             app.ai_connect.job = None;
-            if added.is_empty() {
-                return;
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                if added.is_empty() {
+                    return;
+                }
+                let Some(file) = announced_file() else { return };
+                let (fresh, all) = new_clients(&read_announced(&file), &added);
+                if fresh.is_empty() {
+                    return;
+                }
+                if let Some(dir) = file.parent() {
+                    let _ = std::fs::create_dir_all(dir);
+                }
+                let _ = std::fs::write(&file, serde_json::to_string(&all).unwrap_or_default());
+                let names = fresh.iter().map(|c| client_name(c)).collect::<Vec<_>>().join(", ");
+                app.set_status(tr!("ai.connected_toast", clients = &names), false);
             }
-            let Some(file) = announced_file() else { return };
-            let (fresh, all) = new_clients(&read_announced(&file), &added);
-            if fresh.is_empty() {
-                return;
+            #[cfg(target_arch = "wasm32")]
+            {
+                let _ = added;
             }
-            if let Some(dir) = file.parent() {
-                let _ = std::fs::create_dir_all(dir);
-            }
-            let _ = std::fs::write(&file, serde_json::to_string(&all).unwrap_or_default());
-            let names = fresh.iter().map(|c| client_name(c)).collect::<Vec<_>>().join(", ");
-            app.set_status(tr!("ai.connected_toast", clients = &names), false);
         }
         Err(std::sync::mpsc::TryRecvError::Empty) => {}
         Err(std::sync::mpsc::TryRecvError::Disconnected) => app.ai_connect.job = None,

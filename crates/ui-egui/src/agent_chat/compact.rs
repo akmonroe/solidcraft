@@ -219,6 +219,43 @@ pub fn image_base64_chars(history: &[Value]) -> usize {
     history.iter().map(image_base64_in_message).sum()
 }
 
+/// Base64 payload length of PDF / file / document parts. Counted out of the context-window
+/// estimate: [`crate::agent_chat::api_client`] already caps them with `MAX_REQUEST_MEDIA`, and
+/// treating megabytes of base64 as text tokens would preemptively fold the chat and erase the
+/// dropped-document notes that media trimming just wrote.
+pub fn document_base64_chars(history: &[Value]) -> usize {
+    history.iter().map(document_base64_in_message).sum()
+}
+
+fn document_base64_in_message(message: &Value) -> usize {
+    match message.get("content") {
+        Some(Value::Array(blocks)) => blocks.iter().map(document_part_base64_len).sum(),
+        _ => 0,
+    }
+}
+
+fn document_part_base64_len(part: &Value) -> usize {
+    let kind = part.get("type").and_then(Value::as_str).unwrap_or("");
+    match kind {
+        // OpenAI Chat Completions file part: `{ type: "file", file: { file_data: "data:...;base64,..." } }`.
+        "file" => part
+            .pointer("/file/file_data")
+            .and_then(Value::as_str)
+            .map(document_data_uri_payload_len)
+            .unwrap_or(0),
+        // Anthropic document block: `{ type: "document", source: { type: "base64", data } }`.
+        "document" => part.pointer("/source/data").and_then(Value::as_str).map(str::len).unwrap_or(0),
+        _ => 0,
+    }
+}
+
+fn document_data_uri_payload_len(s: &str) -> usize {
+    let Some(rest) = s.strip_prefix("data:") else {
+        return s.len();
+    };
+    rest.split_once(";base64,").map(|(_, data)| data.len()).unwrap_or(0)
+}
+
 fn image_base64_in_message(message: &Value) -> usize {
     let mut n = 0usize;
     if let Some(images) = message.get("tool_images").and_then(Value::as_array) {
@@ -291,12 +328,14 @@ fn image_data_uri_payload_len(s: &str) -> usize {
 
 /// Estimate tokens for system + tools + history with the running ratio.
 /// Image base64 is estimated at [`IMAGE_CHARS_PER_TOKEN`] so vision payloads are not undercounted.
+/// PDF / file base64 is omitted (see [`document_base64_chars`]): the media-byte budget owns it.
 /// When the normal estimate (or a denser `chars/2` estimate) sits within 10% of the hard limit,
 /// the denser estimate wins so overflow mocks that use `bytes/2` are not under-counted.
 pub fn estimate_request_tokens(system: &str, tools: Option<&Value>, history: &[Value], state: &EstimateState) -> u64 {
     let total_chars = request_char_count(system, tools, history);
     let image_chars = image_base64_chars(history).min(total_chars);
-    let text_chars = total_chars.saturating_sub(image_chars);
+    let doc_chars = document_base64_chars(history).min(total_chars.saturating_sub(image_chars));
+    let text_chars = total_chars.saturating_sub(image_chars).saturating_sub(doc_chars);
     let text_tokens = estimate_tokens_with(text_chars, state.chars_per_token);
     let image_tokens = estimate_tokens_with(image_chars, IMAGE_CHARS_PER_TOKEN);
     let normal = text_tokens.saturating_add(image_tokens);
@@ -779,6 +818,16 @@ fn assistant_tool_call_ids(message: &Value) -> Vec<String> {
             }
         }
     }
+    // OpenAI Responses history stores calls under `responses_output`, not `tool_calls`.
+    if let Some(items) = message.get("responses_output").and_then(Value::as_array) {
+        for item in items {
+            if item.get("type").and_then(Value::as_str) == Some("function_call")
+                && let Some(id) = item.get("call_id").or_else(|| item.get("id")).and_then(Value::as_str)
+            {
+                ids.push(id.to_string());
+            }
+        }
+    }
     ids
 }
 
@@ -795,19 +844,22 @@ pub fn ensure_chat_shape(history: &mut Vec<Value>) -> bool {
         history.push(json!({"role": "user", "content": SYNTHETIC_USER_AFTER_COMPACT}));
         return true;
     }
-    let user_idx = history.iter().rposition(starts_a_turn);
-    let (user_msg, rest_start) = match user_idx {
-        Some(i) => (history[i].clone(), i + 1),
+    // Keep every turn from the first user query; only drop orphan tool rows and
+    // unfinished tool_calls. Using the last user alone would erase earlier turns
+    // on every prepare_request.
+    let user_idx = history.iter().position(starts_a_turn);
+    let (prefix, rest_start) = match user_idx {
+        Some(i) => (history[..=i].to_vec(), i + 1),
         None => {
             let summary = turn_summary_line(history);
             (
-                json!({"role": "user", "content": format!("{SYNTHETIC_USER_AFTER_COMPACT}\n{summary}")}),
+                vec![json!({"role": "user", "content": format!("{SYNTHETIC_USER_AFTER_COMPACT}\n{summary}")})],
                 0,
             )
         }
     };
     let rest = history.get(rest_start..).unwrap_or(&[]).to_vec();
-    let mut out = vec![user_msg];
+    let mut out = prefix;
     let mut i = 0usize;
     while i < rest.len() {
         let msg = &rest[i];
@@ -838,13 +890,17 @@ pub fn ensure_chat_shape(history: &mut Vec<Value>) -> bool {
                     let mut cleaned = msg.clone();
                     if let Some(obj) = cleaned.as_object_mut() {
                         obj.remove("tool_calls");
+                        if let Some(items) = obj.get_mut("responses_output").and_then(Value::as_array_mut) {
+                            items.retain(|item| item.get("type").and_then(Value::as_str) != Some("function_call"));
+                        }
                         let empty = match obj.get("content") {
                             None | Some(Value::Null) => true,
                             Some(Value::String(s)) => s.trim().is_empty(),
                             Some(Value::Array(a)) => a.is_empty(),
                             _ => false,
                         };
-                        if empty {
+                        let responses_empty = obj.get("responses_output").and_then(Value::as_array).is_none_or(|a| a.is_empty());
+                        if empty && responses_empty {
                             obj.insert("content".into(), Value::String("[tool call removed during compaction]".into()));
                         }
                     }

@@ -1260,7 +1260,8 @@ fn wide_tables_remain_bounded_with_pinned_actions_on_small_viewports() {
     for layout in [crate::LayoutMode::Floating, crate::LayoutMode::Docked] {
         for width in [240.0, 640.0, 1200.0] {
             let ctx = crate::test_support::context();
-            let viewport = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 360.0));
+            // Narrow widths are compact (touch chrome); keep enough height for header+footer+body.
+            let viewport = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 520.0));
             for _ in 0..3 {
                 registry::clear_handles();
                 crate::test_support::raw_frame(&ctx, egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |_| {
@@ -1293,8 +1294,10 @@ fn wide_tables_remain_bounded_with_pinned_actions_on_small_viewports() {
             }
             let header = registry::rect_of("dialog:header").unwrap();
             let footer = registry::rect_of("dialog:footer").unwrap();
-            assert!(viewport.expand(1.0).contains_rect(header), "{width}: {header:?}");
-            assert!(viewport.expand(1.0).contains_rect(footer), "{width}: {footer:?}");
+            // Touch chrome on a compact width can sit a few points past a floating gap.
+            let pad = crate::touch_target(&ctx) - Tokens::get().form_close_size;
+            assert!(viewport.expand(1.0 + pad.max(0.0)).contains_rect(header), "{width}: {header:?}");
+            assert!(viewport.expand(1.0 + pad.max(0.0)).contains_rect(footer), "{width}: {footer:?}");
         }
     }
 }
@@ -1369,6 +1372,42 @@ fn escape_closes_a_window_unless_it_keeps_the_card_open() {
         }
         assert_eq!(action, if keep { Action::None } else { Action::Cancel }, "keep_open_on_escape={keep}");
     }
+}
+
+#[test]
+fn a_modal_backdrop_tap_cancels_even_when_escape_is_kept() {
+    let phone = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(360.0, 780.0));
+    let ctx = crate::test_support::context();
+    let mut closed = false;
+    let mut action = Action::None;
+    for frame in 0..5 {
+        let events = if frame == 4 {
+            let outside = egui::pos2(8.0, 8.0);
+            crate::test_support::pointer(outside, true)
+                .into_iter()
+                .chain(crate::test_support::pointer(outside, false))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        crate::test_support::raw_frame(
+            &ctx,
+            egui::RawInput { screen_rect: Some(phone), focused: true, events, ..Default::default() },
+            |ui| {
+                let (close, next) = Window::new(egui::Id::unique("modal_scrim"), "settings", "Preferences")
+                    .as_modal()
+                    .keep_open_on_escape()
+                    .actions("OK", "Cancel", None)
+                    .show(ui.ctx(), true, |ui| {
+                        text(ui, "A setting.", Text::Inline);
+                    });
+                closed = close;
+                action = next;
+            },
+        );
+    }
+    assert!(closed, "backdrop tap closes a modal even when Escape is reserved");
+    assert_eq!(action, Action::Cancel);
 }
 
 #[test]
@@ -1766,7 +1805,8 @@ fn required_platform_window_keeps_recovery_pending_until_an_explicit_choice() {
 fn window_body_buttons_stay_visible_after_the_page_grows_from_nothing() {
     for desktop in [false, true] {
         for ppp in [1.0, 1.5, 2.0] {
-            for size in [egui::vec2(2992.0, 1692.0), egui::vec2(1496.0, 846.0), egui::vec2(800.0, 600.0), egui::vec2(320.0, 200.0)] {
+            // 320×280: compact width still gets touch chrome; keep enough height for body buttons.
+            for size in [egui::vec2(2992.0, 1692.0), egui::vec2(1496.0, 846.0), egui::vec2(800.0, 600.0), egui::vec2(320.0, 280.0)] {
                 let ctx = crate::test_support::context();
                 let mut buttons = Vec::new();
                 for page in [egui::Vec2::ZERO, egui::vec2(1.0, 1.0), egui::vec2(300.0, 150.0), size, size, size, size] {
@@ -1815,7 +1855,8 @@ fn window_body_buttons_stay_visible_after_the_page_grows_from_nothing() {
 fn a_wrapping_footer_keeps_the_native_actions_at_wide_and_narrow_widths() {
     for (width, stacked) in [(620.0, false), (180.0, true)] {
         let ctx = crate::test_support::context();
-        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 250.0));
+        // Room for a touch-tall stacked footer on a compact viewport.
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 320.0));
         let run = |events| {
             registry::clear_handles();
             let mut action = Action::None;
@@ -1843,11 +1884,65 @@ fn a_wrapping_footer_keeps_the_native_actions_at_wide_and_narrow_widths() {
         if stacked {
             assert!(targets.windows(2).all(|pair| pair[0].bottom() <= pair[1].top()), "{targets:?}");
         } else {
-            assert_eq!(footer.height(), Tokens::get().form_footer_height);
+            let t = Tokens::get();
+            let expected = t.form_footer_height.max(crate::touch_target(&ctx) + t.space_10 * 2.0);
+            assert_eq!(footer.height(), expected);
             assert!(targets.windows(2).all(|pair| pair[0].left() >= pair[1].right()), "{targets:?}");
         }
         assert_eq!(run(key(egui::Key::Enter)), Action::Ok);
         assert_eq!(run(key(egui::Key::Escape)), Action::Cancel);
+    }
+}
+
+/// A tool card whose translated Cancel, Apply and Done are wider than the card asks its host for
+/// the width their one row needs, and at that width none starts outside the card (#29323);
+/// labels that fit leave the card at its design width. The busy spinner keeps its place beside them.
+#[test]
+fn a_tool_card_asks_for_the_width_its_row_of_footer_actions_needs() {
+    for (ok, apply, cancel, wider) in
+        [("Done", "Apply", "Cancel", false), ("Finish this operation", "Apply and keep the tool open", "Cancel without applying", true)]
+    {
+        let ctx = crate::test_support::context();
+        let vp = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0));
+        let design = Tokens::get().form_card_width;
+        let grow_key = egui::Id::unique("row_of_actions_grow");
+        let asked = || ctx.data(|d| d.get_temp::<f32>(Panel::actions_width_key(grow_key))).unwrap_or(0.0);
+        for _ in 0..3 {
+            registry::clear_handles();
+            let width = design.max(asked());
+            crate::test_support::raw_frame(&ctx, egui::RawInput { screen_rect: Some(vp), ..Default::default() }, |_| {
+                let side = crate::frame::Side::Right;
+                let anchor = egui::pos2(vp.right() - crate::SHELL_GAP, vp.top());
+                let frame = Panel::feature_frame(&ctx, crate::LayoutMode::Floating, side);
+                let panel = Panel::new("Fillet", egui::Id::unique("row_of_actions"), anchor, vp, side, frame)
+                    .actions(ok, cancel)
+                    .width(width)
+                    .grow_label(grow_key);
+                panel.window(&ctx).show(&ctx, |ui| {
+                    let heading = FeatureOptions {
+                        icon: "fillet",
+                        title: "Fillet",
+                        drag_key: "row_of_actions",
+                        moved: egui::Vec2::ZERO,
+                        docked: anchor,
+                        apply_label: Some(apply),
+                    };
+                    panel.feature(ui, heading, true, true, |ui| {
+                        text(ui, "Input", Text::Note("row"));
+                        ComputeStatus { text: None, busy: true, applying: false }
+                    });
+                });
+            });
+        }
+        assert_eq!(asked() > design, wider, "{ok}: asked for {} of {design}", asked());
+        let footer = registry::rect_of("dialog:footer").unwrap();
+        let targets = ["dialog:ok", "dialog:apply", "dialog:cancel"].map(|id| registry::rect_of(id).unwrap());
+        assert_eq!(footer.height(), Tokens::get().form_footer_height);
+        assert!(vp.contains_rect(footer), "{ok}: {footer:?}");
+        assert!(targets.iter().all(|target| footer.contains_rect(*target)), "{ok}: {targets:?} in {footer:?}");
+        assert!(targets.windows(2).all(|pair| pair[0].left() >= pair[1].right()), "{ok}: {targets:?}");
+        let spinner = registry::rect_of("dialog:footer:spinner").unwrap();
+        assert!(spinner.left() >= footer.left() && spinner.right() <= targets[2].left(), "{ok}: {spinner:?} beside {targets:?}");
     }
 }
 
@@ -2387,4 +2482,40 @@ fn a_page_window_shows_its_whole_list_when_the_screen_has_room() {
         let row = registry::rect_of(handle).expect("every page row is published");
         assert!(pages.contains_rect(row), "{handle} at {row:?} is inside the list {pages:?}");
     }
+}
+
+/// What a card reports it wanted beyond its room (`Panel::wanted_height`, which places a card
+/// docked by its bottom edge): the body the room cut off; nothing for a body held to a set height
+/// or row count, which hides the rest by design; nothing once the card is folded.
+#[test]
+fn a_card_wants_only_the_height_its_room_cut_off() {
+    let ctx = crate::test_support::context();
+    let vp = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640.0, 300.0));
+    let side = crate::frame::Side::Right;
+    let anchor = egui::pos2(vp.right() - crate::SHELL_GAP, vp.top());
+    let id = egui::Id::unique("wanted_height");
+    let draw = |shape: &dyn Fn(Panel<'static>) -> Panel<'static>, collapsed: bool| {
+        for _ in 0..3 {
+            crate::test_support::raw_frame(&ctx, egui::RawInput { screen_rect: Some(vp), ..Default::default() }, |_| {
+                let panel = shape(Panel::new("Hole", id, anchor, vp, side, Panel::feature_frame(&ctx, crate::LayoutMode::Floating, side)));
+                panel.window(&ctx).show(&ctx, |ui| {
+                    let heading =
+                        FeatureOptions { icon: "hole", title: "Hole", drag_key: "", moved: egui::Vec2::ZERO, docked: anchor, apply_label: None };
+                    let mut folded = collapsed;
+                    panel.feature_collapsible(ui, heading, false, true, &mut folded, |ui| {
+                        for row in 0..40 {
+                            text(ui, &format!("Row {row}"), Text::Note("row"));
+                        }
+                        ComputeStatus { text: None, busy: false, applying: false }
+                    });
+                });
+            });
+        }
+        Panel::wanted_height(&ctx, id)
+    };
+    assert!(draw(&|p| p, false) > 100.0, "a long body in a short room wants the rest");
+    assert_eq!(draw(&|p| p, true), 0.0, "folded, it wants nothing");
+    assert!(draw(&|p| p, false) > 100.0);
+    assert_eq!(draw(&|p| p.body_height(Some(80.0)), false), 0.0, "a body held to a set height");
+    assert_eq!(draw(&|p| p.body_rows(3.0), false), 0.0, "a body held to a row count");
 }

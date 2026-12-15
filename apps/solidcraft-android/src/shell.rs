@@ -561,6 +561,9 @@ struct Shell {
     away: bool,
     /// Last known assistant busy flag, for starting / stopping the foreground service.
     assistant_was_busy: bool,
+    /// Phone Assistant sheet was open last frame: closing it forces the IME down so the tool bar
+    /// returns even when WindowInsets still report a keyboard height for a while.
+    assistant_sheet_open: bool,
     /// When the assistant last looked busy (debounce FGS stop on brief Ready flickers).
     assistant_busy_since: Option<Instant>,
     assistant_idle_since: Option<Instant>,
@@ -636,6 +639,7 @@ impl Shell {
             first_start: stored.is_none(),
             away: false,
             assistant_was_busy: false,
+            assistant_sheet_open: false,
             assistant_busy_since: None,
             assistant_idle_since: None,
             restoring: false,
@@ -943,7 +947,12 @@ impl Shell {
         if phone != self.solve.phone_layout() {
             log::info!("Android: the {} layout for a window {:.0} by {:.0} dp", if phone { "phone" } else { "tablet" }, window.x, window.y);
         }
-        self.solve.set_phone_layout(phone, self.insets.keyboard_up());
+        // Hide the phone tool bar only while a field still wants the IME or we are still asking
+        // the Activity to show it. Stale WindowInsets keyboard height after the Assistant closes
+        // (or after hideSoftInput) must not keep the bar empty through history / rotate / resume.
+        let ime = ctx.output(|o| o.ime.is_some());
+        let keyboard = self.insets.keyboard_up() && (ime || self.keyboard.shown());
+        self.solve.set_phone_layout(phone, keyboard);
         self.solve.header = if phone { HeaderLayout::COMPACT } else { HeaderLayout::DESKTOP };
     }
 
@@ -968,6 +977,22 @@ impl Shell {
     /// The on-screen keyboard follows the app's request for text input, and copied text goes to
     /// the system clipboard.
     fn after_frame(&mut self, ctx: &egui::Context) {
+        let sheet = self.solve.phone_layout() && self.solve.agent_chat.open;
+        if self.assistant_sheet_open && !sheet {
+            // Assistant closed while the IME may still be up: drop focus, hide the keyboard, and
+            // put the phone tool bar back before the next insets event arrives.
+            ctx.memory_mut(|m| {
+                if let Some(id) = m.focused() {
+                    m.surrender_focus(id);
+                }
+            });
+            self.keyboard.closed();
+            java::show_keyboard(false);
+            let window = ctx.viewport_rect().size() * ctx.zoom_factor();
+            let phone = solidcraft_ui_egui::phone::phone_sized(window.x, window.y);
+            self.solve.set_phone_layout(phone, false);
+        }
+        self.assistant_sheet_open = sheet;
         let field = ctx.output(|o| o.ime.as_ref().map(|ime| ime.rect));
         let (taps, now) = ctx.input(|i| (keyboard::taps(&i.events), i.time));
         if let Some(show) = self.keyboard.frame(field, &taps, now) {

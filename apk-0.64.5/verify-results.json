@@ -1,0 +1,37 @@
+[
+  {
+    "name": "ui_version",
+    "ok": true,
+    "detail": "version='0.64.5'"
+  },
+  {
+    "name": "canvas_dpr_sized",
+    "ok": true,
+    "detail": "{'dpr': 2, 'canvas': {'w': 800, 'h': 1700, 'cw': 400, 'ch': 850}}"
+  },
+  {
+    "name": "dialog_centered_not_clipped",
+    "ok": true,
+    "detail": "cancel=[207.96875, 780] win=[200, 425] close=[359, 62]"
+  },
+  {
+    "name": "touch_x_closes",
+    "ok": true,
+    "detail": "dialog=None"
+  },
+  {
+    "name": "touch_scrim_closes",
+    "ok": true,
+    "detail": "closed_by=left"
+  },
+  {
+    "name": "touch_120ms_scrim_closes",
+    "ok": true,
+    "detail": "dialog=None"
+  },
+  {
+    "name": "esc_closes",
+    "ok": true,
+    "detail": "dialog=None"
+  }
+]

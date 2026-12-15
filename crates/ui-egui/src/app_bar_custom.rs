@@ -1,6 +1,7 @@
 //! App-bar edit mode. The tray, drag previews and fade are transient; only the item list is saved.
 use crate::ui_kit::{self, Container, Item, Surface};
 use crate::{SolveApp, context_menu};
+use cad_geom::det::DetMath;
 use egui::{FontId, Id, Pos2, Rect, Sense, Stroke, pos2, vec2};
 use serde_json::{Value, json};
 use ui_kit::app_bar::{self, Control};
@@ -748,8 +749,10 @@ pub(crate) fn shield(app: &SolveApp, ctx: &egui::Context) {
         .interactable(app.toolbar_custom.app_bar_customizing)
         .show(ctx, |ui| {
             let (_, response) = ui.allocate_exact_size(below.size(), Sense::CLICK | Sense::DRAG);
-            if response.clicked() {
+            // Scrim tap exits customize like Escape / Cancel — never fall through to the design.
+            if response.clicked() || response.drag_started() {
                 response.surrender_focus();
+                ui.ctx().data_mut(|d| d.insert_temp(Id::unique("sc_appbar_edit_scrim_close"), true));
             }
             let t = solidcraft_theme::Tokens::get();
             ui.painter().rect_filled(below, 0, t.overlay.lerp_to_gamma(t.figure_shadow, 0.85).to_opaque().gamma_multiply(0.7 * fade));
@@ -757,6 +760,10 @@ pub(crate) fn shield(app: &SolveApp, ctx: &egui::Context) {
 }
 pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context) {
     cancel_or_exit(app, ctx);
+    if ctx.data_mut(|d| d.remove_temp::<bool>(Id::unique("sc_appbar_edit_scrim_close"))).unwrap_or(false) {
+        app.toolbar_custom.app_bar_customizing = false;
+        ctx.request_repaint();
+    }
     if !app.toolbar_custom.app_bar_customizing {
         ctx.data_mut(|d| {
             d.remove::<Drag>(drag_key());
@@ -820,7 +827,7 @@ pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context) {
         }
     } else if let Some(s) = &returning {
         let progress = ((ctx.input(|i| i.time) - s.started) / 0.15).clamp(0.0, 1.0) as f32;
-        let result = Some((s.id.clone(), s.from.lerp(s.to, 1.0 - (1.0 - progress).powi(3)), false));
+        let result = Some((s.id.clone(), s.from.lerp(s.to, 1.0 - (1.0 - progress).det_powi(3)), false));
         if progress >= 1.0 {
             returning = None;
         }

@@ -1,0 +1,3 @@
+3a1ed91f86394ee01abfcb7eb026693ef931928ff0c0b0b37efaa4d0bb7ddc8f  solidcraft-0.64.5-android-arm64-v8a.apk
+8e82a322228686adff5105e8c1a7cdb649bf84cb231fb8885f18d2265b8e84df  solidcraft-0.64.5-android-x86_64.apk
+86938ea9d344c4bac93f8d4b1832804fa4641726c0898b2ba9cd152cb2870080  solidcraft-web-0.64.5.zip

@@ -9,7 +9,7 @@
 use cad_mesh::plan::{Curve, Surface};
 use cad_mesh::{FacePlan, Mesh, TessPlan};
 use cad_values::Vec3;
-use solidcraft_engine::geom::tess::EvaluateMesh as _;
+use solidcraft_kernel::services::tess::EvaluateMesh as _;
 use solidcraft_viewport_gpu::TessGpu;
 
 /// How far an evaluated point may be from the kernel's: the shader evaluates in f32, and the
