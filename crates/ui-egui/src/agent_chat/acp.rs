@@ -292,7 +292,19 @@ pub struct McpBridge {
 }
 
 fn absolute_path(path: std::path::PathBuf) -> Option<std::path::PathBuf> {
-    if path.is_absolute() { Some(path) } else { std::env::current_dir().ok().map(|cwd| cwd.join(path)) }
+    if path.is_absolute() {
+        return Some(path);
+    }
+    // `std::env::current_dir` is unsupported on wasm32-unknown-unknown.
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = path;
+        None
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        std::env::current_dir().ok().map(|cwd| cwd.join(path))
+    }
 }
 
 impl McpBridge {
@@ -1047,6 +1059,7 @@ pub fn parse_claude_compact_settings(text: &str) -> ClaudeCompactSettings {
 
 /// Read Claude Code's compaction settings from `dir/settings.json`, overlaid by
 /// `dir/settings.local.json` and an optional process `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` value.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn read_claude_compact_settings_from(dir: &std::path::Path, env_pct_override: Option<&str>) -> ClaudeCompactSettings {
     let mut cfg = ClaudeCompactSettings::default();
     for file in ["settings.json", "settings.local.json"] {
@@ -1071,6 +1084,7 @@ pub fn read_claude_compact_settings_from(dir: &std::path::Path, env_pct_override
 
 /// Claude Code's effective compaction settings on this computer (`CLAUDE_CONFIG_DIR` or
 /// `~/.claude`, plus `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE`).
+#[cfg(not(target_arch = "wasm32"))]
 pub fn claude_compact_settings() -> ClaudeCompactSettings {
     let dir = std::env::var_os("CLAUDE_CONFIG_DIR").map(std::path::PathBuf::from).filter(|p| p.is_absolute()).or_else(|| {
         std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
@@ -1092,6 +1106,11 @@ pub fn claude_compact_settings() -> ClaudeCompactSettings {
             cfg
         }
     }
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn claude_compact_settings() -> ClaudeCompactSettings {
+    ClaudeCompactSettings::default()
 }
 
 /// Effective auto-compaction window for a model whose raw context window is `model_window`.

@@ -227,6 +227,7 @@ pub(crate) fn name_of(path: &Path) -> String {
 /// Read a picture, text file or PDF for a message to an endpoint, which has no tool that opens a
 /// file: any other file, and a PDF too big to send, is refused. CAD files are imported by the
 /// caller, not read here.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn read(path: &Path) -> Result<Attachment, String> {
     let name = name_of(path);
     let meta = std::fs::metadata(path).map_err(|e| failed(&name, e))?;
@@ -271,8 +272,14 @@ pub fn read(path: &Path) -> Result<Attachment, String> {
     }
 }
 
+#[cfg(target_arch = "wasm32")]
+pub fn read(path: &Path) -> Result<Attachment, String> {
+    Err(failed(&name_of(path), "no filesystem on this platform"))
+}
+
 /// A file for a coding agent, whatever its kind: its type, size and path. Nothing of it is read,
 /// so the agent gets it whole, at full size, with its own tools.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn reference(path: &Path) -> Result<Attachment, String> {
     let name = name_of(path);
     let meta = std::fs::metadata(path).map_err(|e| failed(&name, e))?;
@@ -282,6 +289,11 @@ pub fn reference(path: &Path) -> Result<Attachment, String> {
     Ok(Attachment { id: 0, name, content: Content::Reference { path: absolute(path), size: meta.len(), mime: mime_of(path) }, thumb: None })
 }
 
+#[cfg(target_arch = "wasm32")]
+pub fn reference(path: &Path) -> Result<Attachment, String> {
+    Err(failed(&name_of(path), "no filesystem on this platform"))
+}
+
 /// A folder's name on its chip and in the message: its own name, marked as a folder.
 pub(crate) fn folder_name(path: &Path) -> String {
     format!("{}/", name_of(path).trim_end_matches(['/', '\\']))
@@ -289,6 +301,7 @@ pub(crate) fn folder_name(path: &Path) -> String {
 
 /// A folder for a coding agent: it is told where the folder is and lists it with its own tools.
 /// Nothing in it is read here.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn folder(path: &Path) -> Result<Attachment, String> {
     let name = folder_name(path);
     let meta = std::fs::metadata(path).map_err(|e| failed(&name, e))?;
@@ -298,7 +311,13 @@ pub fn folder(path: &Path) -> Result<Attachment, String> {
     Ok(Attachment { id: 0, name, content: Content::Folder { path: absolute(path) }, thumb: None })
 }
 
+#[cfg(target_arch = "wasm32")]
+pub fn folder(path: &Path) -> Result<Attachment, String> {
+    Err(failed(&folder_name(path), "no filesystem on this platform"))
+}
+
 /// The path as an absolute one, so the agent (working in another folder) finds the file.
+#[cfg(not(target_arch = "wasm32"))]
 fn absolute(path: &Path) -> PathBuf {
     std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
 }

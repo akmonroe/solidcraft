@@ -9,6 +9,7 @@
 mod app_geometry;
 mod app_icons;
 mod assets;
+mod assistant_wasm_safety;
 mod book;
 mod ci;
 mod document_icons;
@@ -251,6 +252,9 @@ commands:
                   matrix workers across the binaries in flight; explicit RUST_TEST_THREADS and
                   ACTION_MATRIX_JOBS overrides still win
   wasm            cargo check every library crate and the web app for wasm32-unknown-unknown
+  assistant-wasm-safety
+                  deny wasm-hostile std APIs (SystemTime::now, temp_dir, process::id, thread,
+                  fs, …) in Assistant code compiled for wasm32; use web_time / vfs or cfg-gate
   android         cargo clippy the Android app and its graph for aarch64-linux-android and
                   x86_64-linux-android (-D warnings), with the NDK scripts/android/env.sh pins
                   (scripts/android/setup-sdk.sh installs it; ANDROID_NDK_ROOT overrides it)
@@ -356,6 +360,7 @@ fn main() -> ExitCode {
         Some("plugin-examples") => plugin_examples::run(&root(), rest.contains(&"--run")),
         Some("plugin-ui") => cmd_plugin_ui(),
         Some("wasm") => cmd_wasm(),
+        Some("assistant-wasm-safety") => assistant_wasm_safety::run(&root()),
         Some("android") => cmd_android(),
         Some("web-offline") => web_offline::run(&root(), rest.first().copied()),
         Some("web-offline-test") => {

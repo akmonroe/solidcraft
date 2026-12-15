@@ -1095,9 +1095,12 @@ impl AgentChat {
             if !sent.contains(&format!("at {})", path.display())) {
                 continue;
             }
-            if let Ok(real) = std::fs::canonicalize(path)
-                && !self.by_path.contains(&real)
-            {
+            // wasm32 has no real filesystem: keep the path as given (vfs / virtual).
+            #[cfg(target_arch = "wasm32")]
+            let real = path.to_path_buf();
+            #[cfg(not(target_arch = "wasm32"))]
+            let Ok(real) = std::fs::canonicalize(path) else { continue };
+            if !self.by_path.contains(&real) {
                 self.by_path.push(real);
             }
         }
@@ -1107,8 +1110,15 @@ impl AgentChat {
     /// The path, resolved through links, lies in a file or folder sent by path in this conversation:
     /// a link inside an attached folder that leads out of it doesn't count.
     pub(crate) fn attached_by_path(&self, path: &std::path::Path) -> bool {
-        let Ok(real) = std::fs::canonicalize(path) else { return false };
-        self.by_path.iter().any(|sent| real.starts_with(sent))
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.by_path.iter().any(|sent| path.starts_with(sent) || sent == path)
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let Ok(real) = std::fs::canonicalize(path) else { return false };
+            self.by_path.iter().any(|sent| real.starts_with(sent))
+        }
     }
     /// Files on the next message, read or still being read.
     fn files(&self) -> usize {
@@ -3614,40 +3624,48 @@ fn start_turn_with_on(
 /// file is imported into the design at once, as its own component, and the message says so. To a
 /// coding agent, any file or folder goes by its path instead ([`attach_by_path`]).
 pub fn attach_path(app: &mut SolveApp, path: &str) -> std::result::Result<String, String> {
-    if takes_paths(app) {
-        return attach_by_path(app, path);
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (app, path);
+        // Browser builds attach through the file picker / dropped bytes, not OS paths.
+        return Err(tr!("ui.agent_chat_file_error", name = path, error = "no filesystem on this platform"));
     }
-    if app.agent_chat.files() >= attach::MAX_FILES {
-        return Err(tr!("ui.agent_chat_files_max", max = &attach::MAX_FILES.to_string()));
-    }
-    let p = std::path::Path::new(path);
-    let file = if attach::kind(p) == attach::Kind::Cad {
-        if !p.is_file() {
-            return Err(tr!("ui.agent_chat_file_not_a_file", name = path));
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if takes_paths(app) {
+            return attach_by_path(app, path);
         }
-        // Imported now, as a dropped file is; it joins the message once the import is in, so the
-        // agent is told it was added only when it was. A full queue is refused at once.
-        let name = attach::name_of(p);
-        let (tx, rx) = std::sync::mpsc::channel();
-        let mut request = crate::file_load::Request::new(path, crate::file_load::Kind::Insert);
-        request.reply = Some(tx);
-        crate::file_load::begin_request(app, request).map_err(|e| tr!("ui.agent_chat_import_failed", name = &name, error = &e))?;
-        return Ok(app.agent_chat.importing(name, rx));
-    } else {
-        // A picture is decoded and a PDF read off the window thread: a large one takes long enough
-        // to stop it.
-        #[cfg(not(target_arch = "wasm32"))]
-        if matches!(attach::kind(p), attach::Kind::Picture | attach::Kind::Pdf) {
-            // A missing file is said at once; reading and decoding wait for the worker.
+        if app.agent_chat.files() >= attach::MAX_FILES {
+            return Err(tr!("ui.agent_chat_files_max", max = &attach::MAX_FILES.to_string()));
+        }
+        let p = std::path::Path::new(path);
+        let file = if attach::kind(p) == attach::Kind::Cad {
             if !p.is_file() {
-                return Err(tr!("ui.agent_chat_file_not_a_file", name = &attach::name_of(p)));
+                return Err(tr!("ui.agent_chat_file_not_a_file", name = path));
             }
-            let path = p.to_path_buf();
-            return app.agent_chat.load(attach::name_of(p), move || attach::read(&path));
-        }
-        attach::read(p)?
-    };
-    Ok(app.agent_chat.add_file(file))
+            // Imported now, as a dropped file is; it joins the message once the import is in, so the
+            // agent is told it was added only when it was. A full queue is refused at once.
+            let name = attach::name_of(p);
+            let (tx, rx) = std::sync::mpsc::channel();
+            let mut request = crate::file_load::Request::new(path, crate::file_load::Kind::Insert);
+            request.reply = Some(tx);
+            crate::file_load::begin_request(app, request).map_err(|e| tr!("ui.agent_chat_import_failed", name = &name, error = &e))?;
+            return Ok(app.agent_chat.importing(name, rx));
+        } else {
+            // A picture is decoded and a PDF read off the window thread: a large one takes long enough
+            // to stop it.
+            if matches!(attach::kind(p), attach::Kind::Picture | attach::Kind::Pdf) {
+                // A missing file is said at once; reading and decoding wait for the worker.
+                if !p.is_file() {
+                    return Err(tr!("ui.agent_chat_file_not_a_file", name = &attach::name_of(p)));
+                }
+                let path = p.to_path_buf();
+                return app.agent_chat.load(attach::name_of(p), move || attach::read(&path));
+            }
+            attach::read(p)?
+        };
+        Ok(app.agent_chat.add_file(file))
+    }
 }
 
 /// The conversation's agent reads files with tools of its own (a coding agent), so files and
@@ -3862,12 +3880,20 @@ fn on_permission(app: &mut SolveApp, question: Question) {
 /// Preferences → Assistant → Allowed Folders (`agent_allowed_paths`): a link inside an allowed
 /// folder that leads out of it does not count.
 fn in_allowed_folders(path: &std::path::Path, allowed: &[String]) -> bool {
-    let Ok(real) = std::fs::canonicalize(path) else { return false };
-    configured_allow_paths(allowed)
-        .into_iter()
-        .filter_map(|root| std::fs::canonicalize(root).ok())
-        .filter(|root| root.is_dir())
-        .any(|root| real.starts_with(&root))
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (path, allowed);
+        false
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let Ok(real) = std::fs::canonicalize(path) else { return false };
+        configured_allow_paths(allowed)
+            .into_iter()
+            .filter_map(|root| std::fs::canonicalize(root).ok())
+            .filter(|root| root.is_dir())
+            .any(|root| real.starts_with(&root))
+    }
 }
 
 fn on_permission_on(chat: &mut AgentChat, question: Question, preferences: &crate::prefs::Prefs, policy: &crate::policy::Policy, claude: bool) {
@@ -3951,19 +3977,29 @@ fn runs_claude_code_on(chat: &AgentChat, entries: &[agents::Entry]) -> bool {
 /// `path` is a plan file in the plan folder `plans`: an absolute path to a Markdown file right in
 /// it, never a link. A path through a link to the folder still counts; the folder must exist.
 fn is_plan_file(plans: &std::path::Path, path: &std::path::Path) -> bool {
-    if !path.is_absolute() {
-        return false;
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (plans, path);
+        false
     }
-    let (Ok(plans), Some(folder), Some(name)) = (std::fs::canonicalize(plans), path.parent(), path.file_name()) else { return false };
-    let markdown = std::path::Path::new(name).extension().is_some_and(|e| e.eq_ignore_ascii_case("md"));
-    let in_folder = std::fs::canonicalize(folder).is_ok_and(|folder| folder == plans);
-    // A plan being revised must be a file really in the folder; a new one must not be there yet.
-    // A link, even one to nothing, is neither: where it leads can't be checked.
-    let stays = match std::fs::symlink_metadata(path) {
-        Ok(meta) => meta.is_file() && std::fs::canonicalize(path).is_ok_and(|real| real.parent() == Some(plans.as_path())),
-        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
-    };
-    markdown && in_folder && stays
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if !path.is_absolute() {
+            return false;
+        }
+        let (Ok(plans), Some(folder), Some(name)) = (std::fs::canonicalize(plans), path.parent(), path.file_name()) else {
+            return false;
+        };
+        let markdown = std::path::Path::new(name).extension().is_some_and(|e| e.eq_ignore_ascii_case("md"));
+        let in_folder = std::fs::canonicalize(folder).is_ok_and(|folder| folder == plans);
+        // A plan being revised must be a file really in the folder; a new one must not be there yet.
+        // A link, even one to nothing, is neither: where it leads can't be checked.
+        let stays = match std::fs::symlink_metadata(path) {
+            Ok(meta) => meta.is_file() && std::fs::canonicalize(path).is_ok_and(|real| real.parent() == Some(plans.as_path())),
+            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+        };
+        markdown && in_folder && stays
+    }
 }
 
 /// How long a plan file is kept after its last change: long enough for any conversation still going.

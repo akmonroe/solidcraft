@@ -134,10 +134,19 @@ fn rejected_cache_control(status: u16, body: &Value) -> bool {
 /// A stable session ID for OpenCode Go's routing and prompt cache; one per chat,
 /// not per request. Unique per chat on this machine; the gateway only needs an
 /// opaque stable string.
+///
+/// Uses [`web_time::SystemTime`] and a process-wide counter: `std::time::SystemTime::now`
+/// and `std::process::id` panic on wasm32-unknown-unknown ("time not implemented" /
+/// unsupported process APIs), which made Assistant Connect abort with `unreachable`.
 fn new_session_id() -> String {
     let n = GO_SESSION_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-    format!("solidcraft-{t:x}-{n:x}-{:x}", std::process::id())
+    let t = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    format!("solidcraft-{t:x}-{n:x}")
+}
+
+#[cfg(test)]
+pub(super) fn test_new_session_id() -> String {
+    new_session_id()
 }
 
 /// Which wire protocol one OpenCode Go model speaks. Go exposes one endpoint per

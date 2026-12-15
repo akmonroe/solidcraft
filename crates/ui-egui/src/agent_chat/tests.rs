@@ -1,6 +1,17 @@
 use super::*;
 use std::sync::mpsc::channel;
 
+/// Connect's session id must not call `std::time::SystemTime::now` or `std::process::id`
+/// (both panic on wasm32-unknown-unknown).
+#[test]
+fn new_session_id_is_wasm_safe() {
+    let a = super::api_client::test_new_session_id();
+    let b = super::api_client::test_new_session_id();
+    assert!(a.starts_with("solidcraft-"), "{a}");
+    assert_ne!(a, b, "ids must differ across calls");
+    assert!(!a.contains("--"), "{a}");
+}
+
 /// Connect's working folder must never call `std::env::temp_dir` (panics on wasm32 with
 /// "no filesystem on this platform"). The fallback is [`solidcraft_io::vfs::temp_dir`].
 #[test]

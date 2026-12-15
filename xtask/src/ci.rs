@@ -305,6 +305,7 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
     p.step("ui-containers", || crate::ui_containers::run(root))?;
     p.step("ui-modules", || crate::ui_modules::run(root, o.base.as_deref()))?;
     p.step("mesh-decisions", || crate::mesh_decisions::run(root))?;
+    p.step("assistant-wasm-safety", || crate::assistant_wasm_safety::run(root))?;
     // The same base as the path-picked checks (#22688): a fork clone's `origin/main` may be weeks old.
     let base: Vec<&str> = o.base.as_deref().map(|b| vec!["--base", b]).unwrap_or_default();
     p.step("app-geometry", || crate::app_geometry::run(root, &base))?;
