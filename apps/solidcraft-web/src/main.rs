@@ -659,7 +659,7 @@ mod web {
                 return;
             }
             self.app.set_status(
-                "The browser's graphics device was lost. Reload the page; add ?webgl if WebGPU keeps failing.".into(),
+                "The browser's graphics device was lost. Reload the page; add ?webgl if WebGPU keeps failing.".to_string(),
                 true,
             );
         }

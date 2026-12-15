@@ -248,13 +248,14 @@ pub fn apply_agent_base(solve: &mut SolveApp, base: &str) {
         return;
     };
     let id = solve.preferences.agent_default.clone();
-    if let Some(agent) = solve.preferences.agents.iter_mut().find(|a| a.id == id).or_else(|| solve.preferences.agents.first_mut()) {
-        agent.base_url = url.clone();
-        agent.allow_insecure_http = url.starts_with("http://");
-        agent.kind = Kind::Api;
-        solve.preferences.ai_features = true;
-        log::info!("web: assistant base URL set to {url}");
-    }
+    let index = solve.preferences.agents.iter().position(|a| a.id == id).or_else(|| (!solve.preferences.agents.is_empty()).then_some(0));
+    let Some(index) = index else { return };
+    let agent = &mut solve.preferences.agents[index];
+    agent.base_url = url.clone();
+    agent.allow_insecure_http = url.starts_with("http://");
+    agent.kind = Kind::Api;
+    solve.preferences.ai_features = true;
+    log::info!("web: assistant base URL set to {url}");
 }
 
 /// Register the async fetch hooks the wasm API agent loop uses.
