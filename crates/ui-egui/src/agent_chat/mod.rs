@@ -5830,17 +5830,16 @@ pub fn control(app: &mut SolveApp, ctx: &egui::Context, p: &Value) -> Result<Val
     if let Some(pick) = p.get("picker").and_then(Value::as_bool) {
         app.agent_chat.picking = Some(pick);
     }
+    // Connect / Stop must work on wasm (browser Assistant); Refresh stays desktop-only (ACP discovery).
     #[cfg(not(target_arch = "wasm32"))]
-    {
-        if p.get("refresh").and_then(Value::as_bool) == Some(true) {
-            refresh(app, ctx);
-        }
-        if p.get("stop").and_then(Value::as_bool) == Some(true) {
-            disconnect(app);
-        }
-        if p.get("connect").and_then(Value::as_bool) == Some(true) {
-            connect(app, ctx);
-        }
+    if p.get("refresh").and_then(Value::as_bool) == Some(true) {
+        refresh(app, ctx);
+    }
+    if p.get("stop").and_then(Value::as_bool) == Some(true) {
+        disconnect(app);
+    }
+    if p.get("connect").and_then(Value::as_bool) == Some(true) {
+        connect(app, ctx);
     }
     if p.get("send_input").and_then(Value::as_bool) == Some(true) {
         // What Enter does: the box's text, with its picks, goes.
