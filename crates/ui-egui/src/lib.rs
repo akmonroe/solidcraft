@@ -521,6 +521,7 @@ pub mod toolbar;
 pub mod toolbar_custom;
 pub mod tools;
 mod touch_keyboard;
+pub mod tutorial;
 use solidcraft_ui_intent as ui_intent;
 pub use solidcraft_ui_kit as ui_kit;
 #[cfg(test)]
@@ -1434,6 +1435,8 @@ pub struct SolveApp {
     pub space_mouse: space_mouse::Input,
     /// The first-pen offer of Pencil mode, for this run (`pen_offer`).
     pub(crate) pen_offer: pen_offer::State,
+    /// Kids tutorial overlay (prototype): offer + active step for this run (`tutorial`).
+    pub tutorial: tutorial::State,
     /// The one-time question to make a smooth-scrolling mouse wheel zoom (`wheel_hint`).
     pub wheel_hint: wheel_hint::State,
     pub file_load: file_load::FileLoad,
@@ -1792,6 +1795,7 @@ impl SolveApp {
             parts_library: parts_library::LibraryState::default(),
             space_mouse: Default::default(),
             pen_offer: Default::default(),
+            tutorial: Default::default(),
             wheel_hint: Default::default(),
             file_load: file_load::FileLoad::default(),
             open_meshing: None,
@@ -6392,6 +6396,8 @@ impl SolveApp {
         if self.file_picker.is_none() {
             issue_report::show(self, ui.ctx());
         }
+        // After Home (and the rest of cad_ui) so sample rects are published this frame.
+        tutorial::show(self, ui.ctx());
         if !self.home.open {
             agent_cursor::paint(self, ui.ctx());
         }

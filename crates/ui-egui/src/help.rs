@@ -103,8 +103,8 @@ pub fn available(app: &SolveApp, item: &str) -> bool {
     app.issue_report.draft.is_none() || !matches!(item, "about" | "shortcuts" | "messages" | "crashes" | "connect" | "updates")
 }
 
-/// Run a Help menu item: `docs`, `about`, `updates`, `version` (the release notes), `shortcuts`, `messages`, `report`, `crashes`,
-/// `connect`, `install_cli` (macOS).
+/// Run a Help menu item: `docs`, `about`, `updates`, `version` (the release notes), `shortcuts`, `messages`,
+/// `tutorial`, `report`, `crashes`, `connect`, `install_cli` (macOS).
 pub fn run(app: &mut SolveApp, ctx: &egui::Context, item: &str) {
     app.help.menu = false;
     if !available(app, item) {
@@ -127,6 +127,7 @@ pub fn run(app: &mut SolveApp, ctx: &egui::Context, item: &str) {
             app.set_status(msg, error);
         }
         "messages" => app.messages.open = true,
+        "tutorial" => crate::tutorial::start(app),
         id if crate::links::by_id(id).is_some() => {
             crate::links::run(ctx, id);
         }
@@ -289,6 +290,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context, anchor: egui::Pos2) {
             ("updates", tr!("update.check_for_updates"), "update"),
             ("shortcuts", "Keyboard Shortcuts", "list"),
             ("messages", "Messages…", "list"),
+            ("tutorial", tr!("help.show_tutorial"), "help"),
             ("report", "Report an Issue…", "bug_report"),
             ("crashes", "Crash Reports…", "status_error"),
             ("connect", "Connect AI assistants…", "settings"),

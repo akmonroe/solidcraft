@@ -1,0 +1,16 @@
+{
+  "en": {
+    "help.show_tutorial": "Show tutorial",
+    "tutorial.done_toast": "Nice! More steps coming soon.",
+    "tutorial.next": "Next",
+    "tutorial.offer_body": "A short tour of SolidCraft. You can skip anytime.",
+    "tutorial.offer_title": "Try a quick tutorial?",
+    "tutorial.show_me": "Show me",
+    "tutorial.skip": "Skip",
+    "tutorial.step1_tap_sample": "Tap a sample to open it!",
+    "tutorial.step2_parameters": "Open Parameters to change sizes.",
+    "tutorial.step3_change_param": "Change a parameter and watch the model.",
+    "tutorial.step4_rebuild": "See the part rebuild with your number.",
+    "tutorial.step5_measure_or_save": "Measure a distance or save your design."
+  }
+}

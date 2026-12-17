@@ -69,6 +69,10 @@ macro_rules! unpaged_preferences {
             /// Preferences page shows or resets it. Off (the default): a new Hole opens with the usual
             /// defaults (or the session's, with `remember_dialog_values`).
             hole_remember: bool = false;
+            /// The kids tutorial first-launch offer was answered (Show me, Skip, or the step card's
+            /// Skip/Next). Help › Show tutorial still reopens the overlay. No Preferences page shows
+            /// or resets it (`tutorial`).
+            kids_tutorial_seen: bool = false;
             /// The user's library places, in the order their libraries are used, after the built-in library
             /// and My Library (`library_places`). Changed through `library.places.*`; no page reset
             /// discards them.
