@@ -235,6 +235,11 @@ fn navigation<A>(ui: &mut egui::Ui, id: &str, back: Option<Back<'_, A>>, rail: V
 fn publish(id: &str, response: &egui::Response) {
     solidcraft_ui_registry::publish_handle(id, response.rect.center());
     solidcraft_ui_registry::publish_rect(id, response.rect);
+    // Inside this ScrollArea so egui applies the target at end-of-show (a call after Home
+    // cannot scroll it). `None` align only moves when the rect is outside the clip.
+    if solidcraft_ui_registry::scroll_into_view_requested(id) {
+        response.scroll_to_me(None);
+    }
 }
 
 fn content<A>(ui: &mut egui::Ui, id: &str, heading: (&str, &str, Option<&str>), body: Body<'_, A>, narrow: bool, chosen: &mut Option<A>) {

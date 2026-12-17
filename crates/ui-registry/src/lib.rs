@@ -17,6 +17,9 @@ thread_local! {
     /// and counts by name, for checks.
     static RECTS: RefCell<Vec<(String, egui::Rect)>> = const { RefCell::new(Vec::new()) };
     static COUNTS: RefCell<Vec<(String, f64)>> = const { RefCell::new(Vec::new()) };
+    /// Widget id that should call [`egui::Response::scroll_to_me`] when published (e.g. a tutorial
+    /// spotlight target below the fold). Set before the host draws; cleared each [`clear_handles`].
+    static SCROLL_INTO_VIEW: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
 /// A manipulator's handle drawn this frame at `at` (screen), by name: "arrow" (a dialog's value
@@ -93,11 +96,23 @@ pub fn isolated<R>(paint: impl FnOnce() -> R) -> R {
     paint()
 }
 
+/// Ask the next publish of `id` to scroll its parent [`egui::ScrollArea`] so the widget is visible.
+/// Call before the host draws that widget; [`clear_handles`] clears it each frame.
+pub fn request_scroll_into_view(id: impl Into<String>) {
+    SCROLL_INTO_VIEW.with(|c| *c.borrow_mut() = Some(id.into()));
+}
+
+/// Whether [`request_scroll_into_view`] named this widget for the current frame.
+pub fn scroll_into_view_requested(id: &str) -> bool {
+    SCROLL_INTO_VIEW.with(|c| c.borrow().as_deref() == Some(id))
+}
+
 /// Forget last frame's handles, rects and counts (called as a frame starts).
 pub fn clear_handles() {
     HANDLES.with(|h| h.borrow_mut().clear());
     RECTS.with(|h| h.borrow_mut().clear());
     COUNTS.with(|h| h.borrow_mut().clear());
+    SCROLL_INTO_VIEW.with(|c| *c.borrow_mut() = None);
 }
 
 #[cfg(test)]
