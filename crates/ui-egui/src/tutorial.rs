@@ -195,6 +195,7 @@ fn show_active(app: &mut SolveApp, ctx: &egui::Context, index: usize) {
         if hole.is_positive() {
             let hit = ui.interact(hole, ui.scope_id().with("spotlight"), Sense::click_and_drag());
             crate::scenario::publish_rect("tutorial:spotlight", hole);
+            crate::scenario::publish_handle("tutorial:spotlight", hole.center());
             if hit.clicked() || hit.drag_started() {
                 open_target = true;
             }
@@ -202,6 +203,7 @@ fn show_active(app: &mut SolveApp, ctx: &egui::Context, index: usize) {
 
         paint_card(ui, card_rect, step, phone, &mut skip_clicked, &mut next_clicked);
         crate::scenario::publish_rect("tutorial:card", card_rect);
+        crate::scenario::publish_handle("tutorial:card", card_rect.center());
     });
 
     if skip_clicked {
