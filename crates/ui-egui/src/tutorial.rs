@@ -95,6 +95,14 @@ pub fn swallows_outside(spotlight: Rect, card: Rect, pos: Pos2) -> bool {
     !spotlight.contains(pos) && !card.contains(pos)
 }
 
+/// Before Home draws: request scroll-into-view for the active step's target (applied when the
+/// sample card publishes inside the Start page [`egui::ScrollArea`]).
+pub fn prepare(app: &SolveApp) {
+    if let Phase::Active { index: 0 } = app.tutorial.phase {
+        solidcraft_ui_registry::request_scroll_into_view(STEPS[0].target_id);
+    }
+}
+
 /// Draw the first-launch offer and/or the active overlay. Call after Home has published rects.
 pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     maybe_offer(app, ctx);
@@ -161,16 +169,19 @@ fn show_active(app: &mut SolveApp, ctx: &egui::Context, index: usize) {
 
     let domain = ctx.content_rect();
     let phone = phone::phone_sized(domain.width(), domain.height());
+    let landscape = domain.width() > domain.height();
+    // Re-resolve every frame: Home's ScrollArea can move the sample after a scroll request.
     let spotlight = crate::scenario::rect_of(step.target_id).unwrap_or(Rect::NOTHING);
-    let hole = if spotlight.is_positive() {
+    let in_view = target_in_view(spotlight, domain);
+    let hole = if in_view {
         spotlight.expand(Tokens::get().space_6).intersect(domain)
     } else {
-        // Target not laid out yet: still block the screen; card still shows.
+        // Off-screen or not laid out yet: no cutout until scroll brings it in.
         Rect::NOTHING
     };
 
     let card_size = card_size(ctx, phone);
-    let card_rect = place_card(domain, hole, card_size, phone);
+    let card_rect = place_card(domain, hole, card_size, phone, landscape);
 
     let mut open_target = false;
     let mut skip_clicked = false;
@@ -182,14 +193,20 @@ fn show_active(app: &mut SolveApp, ctx: &egui::Context, index: usize) {
     area.fixed_pos(domain.min).constrain(false).show(ctx, |ui| {
         ui.set_min_size(domain.size());
         ui.set_clip_rect(domain);
+        // Keep repainting while the Start page ScrollArea animates the sample into view.
+        if spotlight.is_positive() && !in_view {
+            ui.ctx().request_repaint();
+        }
         paint_scrim_hole(ui, domain, hole);
-        // Swallow taps on the dim regions (phone drawer pattern: click or short drag).
+        // When the target is off-screen, sense click only so Home can still receive swipe
+        // scrolls; once it is in view, also absorb short drags (phone drawer pattern).
+        let scrim_sense = if in_view { Sense::click_and_drag() } else { Sense::click() };
         for (i, band) in scrim_bands(domain, hole).into_iter().enumerate() {
             if !band.is_positive() {
                 continue;
             }
-            let r = ui.interact(band, ui.scope_id().with(("scrim", i)), Sense::click_and_drag());
-            let _ = r.clicked() || r.drag_started();
+            let r = ui.interact(band, ui.scope_id().with(("scrim", i)), scrim_sense);
+            let _ = r.clicked() || (in_view && r.drag_started());
         }
         // Spotlight hole: a tap opens the sample (and ends the tutorial).
         if hole.is_positive() {
@@ -213,6 +230,19 @@ fn show_active(app: &mut SolveApp, ctx: &egui::Context, index: usize) {
     }
 }
 
+/// Enough of the target intersects the window that a spotlight cutout is useful.
+pub fn target_in_view(spotlight: Rect, domain: Rect) -> bool {
+    if !spotlight.is_positive() || !domain.is_positive() {
+        return false;
+    }
+    let visible = spotlight.intersect(domain);
+    if !visible.is_positive() {
+        return false;
+    }
+    // Prefer the center on-screen; otherwise require a substantial strip so a 1 px sliver fails.
+    domain.contains(spotlight.center()) || visible.height() >= (spotlight.height() * 0.5).min(40.0)
+}
+
 fn card_size(ctx: &egui::Context, phone: bool) -> Vec2 {
     let t = Tokens::get();
     let width = if phone {
@@ -224,11 +254,11 @@ fn card_size(ctx: &egui::Context, phone: bool) -> Vec2 {
     vec2(width, height)
 }
 
-fn place_card(domain: Rect, hole: Rect, size: Vec2, phone: bool) -> Rect {
+fn place_card(domain: Rect, hole: Rect, size: Vec2, phone: bool, landscape: bool) -> Rect {
     let t = Tokens::get();
     let margin = t.space_8;
-    if phone {
-        // Bottom sheet: keep clear of the spotlight when possible.
+    // Portrait phone: bottom sheet, kept clear of the spotlight when possible.
+    if phone && !landscape {
         let mut top = domain.max.y - size.y - margin;
         if hole.is_positive() && top < hole.max.y + margin {
             top = (hole.min.y - size.y - margin).max(domain.min.y + margin);
@@ -236,23 +266,40 @@ fn place_card(domain: Rect, hole: Rect, size: Vec2, phone: bool) -> Rect {
         let left = domain.center().x - size.x * 0.5;
         return Rect::from_min_size(pos2(left.clamp(domain.min.x + margin, domain.max.x - size.x - margin), top), size);
     }
-    // Desktop: prefer right of the spotlight, then left, then below.
+    // Desktop and landscape phone: never cover the spotlight; prefer beside, then above/below.
     if hole.is_positive() {
-        let right = Rect::from_min_size(pos2(hole.max.x + margin, hole.min.y), size);
-        if domain.contains_rect(right) {
-            return right;
+        let candidates = [
+            Rect::from_min_size(pos2(hole.max.x + margin, hole.min.y), size),
+            Rect::from_min_size(pos2(hole.min.x - margin - size.x, hole.min.y), size),
+            Rect::from_min_size(pos2(hole.min.x, hole.min.y - margin - size.y), size),
+            Rect::from_min_size(pos2(hole.min.x, hole.max.y + margin), size),
+        ];
+        for candidate in candidates {
+            if domain.contains_rect(candidate) && !candidate.intersects(hole) {
+                return candidate;
+            }
         }
-        let left = Rect::from_min_size(pos2(hole.min.x - margin - size.x, hole.min.y), size);
-        if domain.contains_rect(left) {
-            return left;
+        // Clamp to the domain while shifting away from the hole if they still overlap.
+        let mut left = hole.max.x + margin;
+        if left + size.x > domain.max.x - margin {
+            left = (hole.min.x - margin - size.x).max(domain.min.x + margin);
         }
-        let below = Rect::from_min_size(pos2(hole.min.x, hole.max.y + margin), size);
-        if domain.contains_rect(below) {
-            return below;
+        left = left.clamp(domain.min.x + margin, (domain.max.x - size.x - margin).max(domain.min.x + margin));
+        let mut top = hole.min.y.clamp(domain.min.y + margin, (domain.max.y - size.y - margin).max(domain.min.y + margin));
+        let mut rect = Rect::from_min_size(pos2(left, top), size);
+        if rect.intersects(hole) {
+            top = (hole.min.y - margin - size.y).max(domain.min.y + margin);
+            if top + size.y > hole.min.y && hole.max.y + margin + size.y <= domain.max.y {
+                top = hole.max.y + margin;
+            }
+            rect = Rect::from_min_size(pos2(left, top), size);
         }
+        return rect;
     }
-    let left = (domain.center().x - size.x * 0.5).clamp(domain.min.x + margin, domain.max.x - size.x - margin);
-    let top = (domain.center().y - size.y * 0.5).clamp(domain.min.y + margin, domain.max.y - size.y - margin);
+    // No spotlight yet (still scrolling into view): pin the card to the top so it does not
+    // sit over the Samples area the kid is scrolling toward.
+    let left = (domain.center().x - size.x * 0.5).clamp(domain.min.x + margin, (domain.max.x - size.x - margin).max(domain.min.x + margin));
+    let top = domain.min.y + margin;
     Rect::from_min_size(pos2(left, top), size)
 }
 
@@ -396,5 +443,67 @@ mod tests {
         let hole = Rect::from_min_size(pos2(50.0, 50.0), vec2(40.0, 40.0));
         let card = crate::scenario::rect_of("tutorial:card").unwrap_or(Rect::from_min_size(pos2(0.0, 400.0), vec2(100.0, 80.0)));
         assert!(swallows_outside(hole, card, pos2(5.0, 5.0)));
+    }
+
+    #[test]
+    fn target_in_view_requires_a_real_intersection() {
+        let domain = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 360.0));
+        let on = Rect::from_min_size(pos2(100.0, 80.0), vec2(120.0, 90.0));
+        assert!(target_in_view(on, domain));
+        let below = Rect::from_min_size(pos2(100.0, 400.0), vec2(120.0, 90.0));
+        assert!(!target_in_view(below, domain));
+        assert!(!target_in_view(Rect::NOTHING, domain));
+    }
+
+    #[test]
+    fn landscape_phone_card_stays_clear_of_spotlight() {
+        let domain = Rect::from_min_size(pos2(0.0, 0.0), vec2(775.0, 357.0));
+        let hole = Rect::from_min_size(pos2(220.0, 120.0), vec2(140.0, 100.0));
+        let size = vec2(280.0, 120.0);
+        let card = place_card(domain, hole, size, true, true);
+        assert!(domain.contains_rect(card) || domain.intersects(card), "card on screen: {card:?}");
+        assert!(!card.intersects(hole), "landscape card must not cover the spotlight: card={card:?} hole={hole:?}");
+    }
+
+    /// Landscape phone Start page: Samples sit below the fold until scrolled. After Show tutorial,
+    /// the Vent Plate target must end up inside the visible area so the spotlight can draw.
+    #[test]
+    fn landscape_phone_scrolls_sample_into_view_on_start() {
+        use serde_json::json;
+
+        let mut h = Harness::new();
+        // Phone-class landscape (same points as phone_tests::LANDSCAPE).
+        h.call("ui.resize", json!({"width": 775.0, "height": 357.0}));
+        h.app.set_phone_layout(true, false);
+        h.app.home.open = true;
+        h.app.preferences.kids_tutorial_seen = true;
+        h.frames(8);
+
+        let domain_before = h.ctx.content_rect();
+        assert!(domain_before.width() > domain_before.height(), "landscape viewport");
+        let before = crate::scenario::rect_of(STEPS[0].target_id);
+        // On a short landscape Start page the sample is typically below the fold before we scroll.
+        if let Some(rect) = before {
+            assert!(
+                !target_in_view(rect, domain_before),
+                "precondition: sample below fold before start (rect={rect:?} domain={domain_before:?})"
+            );
+        }
+
+        start(&mut h.app);
+        // scroll_to_rect applies on the next ScrollArea pass; allow the egui scroll animation.
+        h.frames(60);
+
+        let domain = h.ctx.content_rect();
+        let target = crate::scenario::rect_of(STEPS[0].target_id).expect("Vent Plate sample published");
+        assert!(
+            target_in_view(target, domain),
+            "sample must be in the visible area after start (target={target:?} domain={domain:?})"
+        );
+        let spot = crate::scenario::rect_of("tutorial:spotlight").expect("spotlight after scroll");
+        assert!(spot.is_positive() && domain.intersects(spot), "spotlight visible: {spot:?}");
+        if let Some(card) = crate::scenario::rect_of("tutorial:card") {
+            assert!(!card.intersects(spot), "card must not cover spotlight in landscape: card={card:?} spot={spot:?}");
+        }
     }
 }

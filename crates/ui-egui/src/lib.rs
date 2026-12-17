@@ -6437,6 +6437,9 @@ impl SolveApp {
         self.preferences.dialog_buttons.publish(ui.ctx());
         self.preferences.toast_place.publish(ui.ctx());
         scenario::clear_handles();
+        // Before Home publishes sample rects: ask the Start page ScrollArea to bring the
+        // tutorial target into view (must be requested inside that ScrollArea, not after).
+        tutorial::prepare(self);
         self.poll_feature_edit(ui.ctx());
         self.poll_deferred(ui.ctx());
         self.poll_delete_check(ui.ctx());
