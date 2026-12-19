@@ -174,6 +174,12 @@ pub fn set_clipboard_reader(read: fn() -> Option<String>) {
     let _ = CLIPBOARD_READER.set(read);
 }
 
+/// The system clipboard's text for a Paste control (host reader on Android, test buffer in unit
+/// tests, arboard elsewhere when available).
+pub fn read_clipboard() -> Option<String> {
+    clipboard_text()
+}
+
 /// The system clipboard's text, if it holds any.
 fn clipboard_text() -> Option<String> {
     #[cfg(test)]

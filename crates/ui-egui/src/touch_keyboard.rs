@@ -38,6 +38,24 @@ fn state_id() -> egui::Id {
     egui::Id::unique("sc_touch_keyboard")
 }
 
+fn host_keyboard_id() -> egui::Id {
+    egui::Id::unique("sc_touch_keyboard_host")
+}
+
+/// What the Android (or web) host should treat as a system-keyboard request after [`hold`] runs:
+/// egui's `Output::ime` is cleared for touch fields that have not been tapped yet, so the host
+/// must read this instead of `ime` alone.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HostKeyboard {
+    pub field: Option<egui::Rect>,
+    pub wants_system: bool,
+}
+
+/// After [`hold`], the field rect and whether the system keyboard should be up this frame.
+pub fn host_keyboard(ctx: &egui::Context) -> HostKeyboard {
+    ctx.data(|data| data.get_temp::<HostKeyboard>(host_keyboard_id())).unwrap_or_default()
+}
+
 /// Let the focused field `id` have the system keyboard, as if it had been tapped (the dimension
 /// box's own pad handing over).
 pub(crate) fn allow(ctx: &egui::Context, id: egui::Id) {
@@ -106,7 +124,17 @@ pub(crate) fn hold(app: &mut SolveApp, ctx: &egui::Context) {
     {
         ctx.memory_mut(|memory| memory.surrender_focus(id));
     }
-    ctx.data_mut(|data| data.insert_temp(state_id(), s));
+    let field_rect = focused.and_then(|id| {
+        ctx.viewport(|v| v.this_pass.widgets.get(id).or_else(|| v.prev_pass.widgets.get(id)).map(|w| w.rect))
+    });
+    let wants_system = focused.is_some_and(|id| {
+        pad.is_none()
+            && (!by_hand || s.tapped == Some(id) || s.keyboard == Some(id))
+    });
+    ctx.data_mut(|data| {
+        data.insert_temp(state_id(), s);
+        data.insert_temp(host_keyboard_id(), HostKeyboard { field: field_rect, wants_system });
+    });
 }
 
 /// The pad under `field` (above it when there's no room below), kept on screen; the key tapped,
@@ -147,6 +175,7 @@ fn pad_events(key: PadKey) -> Vec<Event> {
 
 #[cfg(test)]
 mod tests {
+    use super::host_keyboard;
     use crate::dialogs::Kind;
     use crate::input_sources::{Phase, PointerEvent, PointerFrame, Source};
     use crate::scenario::Harness;
@@ -251,5 +280,34 @@ mod tests {
         h.frames(1);
         let after = distance(&h).unwrap_or_default();
         assert!(after.len() == 3 && after.contains("30") && after.contains('5'), "a second tap keeps the value and types into it: {after:?}");
+    }
+
+    #[test]
+    fn the_host_sees_a_system_keyboard_request_after_a_tapped_text_field() {
+        crate::dim_view::cancel();
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.call("ui.prefs", json!({"open":"General"}));
+        h.frames(4);
+        let search = crate::prefs::search_id();
+        finger(&mut h);
+        crate::test_support::click(&mut h, "prefs:search");
+        h.frames(2);
+        let host = host_keyboard(&h.ctx);
+        assert!(h.ctx.memory(|m| m.has_focus(search)));
+        assert!(host.wants_system, "a tapped search field asks the host for the system keyboard");
+        assert!(host.field.is_some_and(|r| r.is_positive()));
+    }
+
+    #[test]
+    fn the_host_holds_back_the_keyboard_until_a_text_field_is_tapped() {
+        crate::dim_view::cancel();
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.call("ui.prefs", json!({"open":"General"}));
+        h.frames(4);
+        finger(&mut h);
+        h.frames(2);
+        assert!(!host_keyboard(&h.ctx).wants_system, "no tap on a field yet");
     }
 }

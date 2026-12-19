@@ -541,6 +541,8 @@ struct Shell {
     solve: SolveApp,
     docs: Rc<RefCell<Documents>>,
     keyboard: Visibility,
+    /// Whether the UI still wants the soft keyboard after touch-keyboard policy (`touch_keyboard::hold`).
+    want_keyboard: bool,
     /// Text being composed on the on-screen keyboard.
     composing: bool,
     insets: Insets,
@@ -626,6 +628,7 @@ impl Shell {
             solve,
             docs,
             keyboard: Visibility::default(),
+            want_keyboard: false,
             composing: false,
             insets: Insets::default(),
             pointers: Pointers::default(),
@@ -836,7 +839,7 @@ impl Shell {
             match kind.as_deref() {
                 Some("insets") => match serde_json::from_value::<Insets>(event) {
                     Ok(insets) => {
-                        if self.insets.keyboard_up() && !insets.keyboard_up() {
+                        if self.insets.keyboard_up() && !insets.keyboard_up() && !self.want_keyboard {
                             self.keyboard.closed();
                         }
                         self.insets = insets;
@@ -950,8 +953,9 @@ impl Shell {
         // Hide the phone tool bar only while a field still wants the IME or we are still asking
         // the Activity to show it. Stale WindowInsets keyboard height after the Assistant closes
         // (or after hideSoftInput) must not keep the bar empty through history / rotate / resume.
-        let ime = ctx.output(|o| o.ime.is_some());
-        let keyboard = self.insets.keyboard_up() && (ime || self.keyboard.shown());
+        let host = solidcraft_ui_egui::host_keyboard(ctx);
+        let wants_ime = host.wants_system || ctx.output(|o| o.ime.is_some());
+        let keyboard = self.insets.keyboard_up() && (wants_ime || self.keyboard.shown());
         self.solve.set_phone_layout(phone, keyboard);
         self.solve.header = if phone { HeaderLayout::COMPACT } else { HeaderLayout::DESKTOP };
     }
@@ -993,11 +997,15 @@ impl Shell {
             self.solve.set_phone_layout(phone, false);
         }
         self.assistant_sheet_open = sheet;
-        let field = ctx.output(|o| o.ime.as_ref().map(|ime| ime.rect));
+        let host = solidcraft_ui_egui::host_keyboard(ctx);
+        let field = host
+            .field
+            .or_else(|| ctx.output(|o| o.ime.as_ref().map(|ime| ime.rect)));
         let (taps, now) = ctx.input(|i| (keyboard::taps(&i.events), i.time));
         if let Some(show) = self.keyboard.frame(field, &taps, now) {
             java::show_keyboard(show);
         }
+        self.want_keyboard = host.wants_system || self.keyboard.shown();
         if self.keyboard.going(field) {
             ctx.request_repaint_after(Duration::from_secs_f64(keyboard::GAP));
         }

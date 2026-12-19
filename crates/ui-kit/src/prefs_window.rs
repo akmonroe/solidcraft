@@ -395,6 +395,7 @@ fn search_header<S: Host>(ui: &mut Ui, host: &mut S, options: &Options<'_, S>) {
     }
     solidcraft_ui_registry::publish_handle(&format!("{}:search", options.prefix), field.rect.center());
     if field.has_focus() {
+        crate::Window::unfold(ui.ctx(), options.id);
         settings_search::note_key_sink(ui.ctx());
     }
     settle_search(host.window());

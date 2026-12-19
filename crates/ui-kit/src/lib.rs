@@ -303,6 +303,7 @@ pub use text::ellipsize_middle;
 pub use text::paint_anchored;
 pub use text::paint_text;
 pub use text_menu::menu_open as text_menu_open;
+pub use text_menu::read_clipboard;
 #[cfg(target_os = "android")]
 pub use text_menu::set_clipboard_reader;
 pub use theme_picker::*;
