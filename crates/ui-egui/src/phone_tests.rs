@@ -470,6 +470,70 @@ fn preferences_closes_by_scrim_tap_on_a_phone() {
     }
 }
 
+/// With the Preferences search field focused, a shorter viewport (as when the IME is up) must keep
+/// the window open, unfolded, and the search field focused so typing still works.
+#[test]
+fn preferences_search_stays_open_when_the_viewport_shrinks_for_the_keyboard() {
+    let mut h = phone(PORTRAIT);
+    assert_eq!(h.call("ui.prefs", json!({"open": "General"}))["ok"], true);
+    h.frames(4);
+    click(&mut h, "prefs:search");
+    h.frames(3);
+    let search = crate::prefs::search_id();
+    assert!(h.ctx.memory(|m| m.has_focus(search)), "search has the keyboard");
+    h.call("ui.resize", json!({"width": PORTRAIT.0, "height": 280.0}));
+    h.frames(6);
+    assert!(h.app.prefs_window.shell.open, "Preferences stays open");
+    assert!(rect_of("dialog:page_body").is_some(), "the page body is still shown, not folded to the header bar");
+    assert!(h.ctx.memory(|m| m.has_focus(search)), "search keeps focus after the shrink");
+    let card = rect_of("dialog:window").or_else(|| rect_of("prefs:window")).expect("Preferences card");
+    let view = h.ctx.content_rect();
+    assert!(card.height() > solidcraft_theme::Tokens::get().form_header_height * 2.0);
+    assert!(card.bottom() <= view.bottom() + 1.0, "card stays inside the shrunken content area");
+}
+
+/// Add agent stays usable on a phone when the IME shrinks the viewport: the dialog stays open and
+/// the focused field keeps the keyboard request.
+#[test]
+fn add_agent_dialog_stays_open_when_the_viewport_shrinks_for_the_keyboard() {
+    #[derive(Default)]
+    struct StubSecrets;
+    impl crate::agent_chat::backend::Secrets for StubSecrets {
+        fn get(&self, _: &str) -> Result<Option<String>, String> {
+            Ok(None)
+        }
+        fn set(&self, _: &str, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn delete(&self, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+    }
+    let mut h = phone_with_ai(PORTRAIT);
+    h.app.services.secrets = Some(std::sync::Arc::new(StubSecrets));
+    assert_eq!(h.call("ui.prefs", json!({"open": "AI"}))["ok"], true);
+    h.frames(4);
+    click(&mut h, "prefs:ai_add");
+    h.frames(4);
+    assert!(handle_at("ai_add:add").is_some());
+    if let Some(s) = h.app.agent_chat.settings.add.as_mut() {
+        s.kind = crate::agent_chat::settings::AddKind::Api;
+    }
+    h.frames(2);
+    click(&mut h, "ai_add:key");
+    h.frames(3);
+    let key = crate::agent_chat::settings::add_key_field_id();
+    assert!(h.ctx.memory(|m| m.has_focus(key)), "API key field focused");
+    h.call("ui.resize", json!({"width": PORTRAIT.0, "height": 280.0}));
+    h.frames(6);
+    assert!(handle_at("ai_add:add").is_some(), "Add agent dialog still drawn");
+    assert!(h.ctx.memory(|m| m.has_focus(key)), "API key field keeps focus");
+    assert!(
+        crate::host_keyboard(&h.ctx).wants_system || h.output.ime.is_some(),
+        "the API key field still asks for the system keyboard"
+    );
+}
+
 /// Web narrow QA (400×850): Preferences must fit inside the viewport and a pointer press outside
 /// the card (mouse down → short hold → up, then a touch tap) must close it without starting a tool.
 #[test]

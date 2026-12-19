@@ -1941,11 +1941,29 @@ pub fn dialog(app: &mut SolveApp, ctx: &egui::Context) {
                         }
                     }
                     ui_kit::row(ui, tr!("ui.ai_key"), |ui| {
-                        ui.add_enabled_ui(has_keychain, |ui| {
-                            let hint = tr_by_id(if s.saved_key { "ui.ai_key_keep_hint" } else { "ui.ai_key_hint" });
-                            let r = ui_kit::password_field(ui, egui::Id::unique("sc_ai_add_key"), &mut s.key, hint);
-                            solidcraft_ui_registry::publish_target("ai_add:key", r.rect);
-                            s.list_again |= r.lost_focus();
+                        ui.horizontal(|ui| {
+                            ui.add_enabled_ui(has_keychain, |ui| {
+                                let hint = tr_by_id(if s.saved_key { "ui.ai_key_keep_hint" } else { "ui.ai_key_hint" });
+                                let r = ui_kit::password_field(ui, add_key_field_id(), &mut s.key, hint);
+                                solidcraft_ui_registry::publish_target("ai_add:key", r.rect);
+                                s.list_again |= r.lost_focus();
+                            });
+                            let phone = crate::phone::phone_sized(
+                                ui.ctx().viewport_rect().width() * ui.ctx().zoom_factor(),
+                                ui.ctx().viewport_rect().height() * ui.ctx().zoom_factor(),
+                            );
+                            if phone {
+                                ui.set_min_size(egui::vec2(crate::phone::TARGET, crate::phone::TARGET));
+                            }
+                            let paste = ui_kit::button(ui, tr!("ui.paste"), ui_kit::Button::Normal);
+                            solidcraft_ui_registry::publish_target("ai_add:key_paste", paste.rect);
+                            if paste.clicked()
+                                && let Some(clip) = ui_kit::read_clipboard()
+                                && apply_pasted_api_key(&mut s.key, &clip)
+                            {
+                                s.error = None;
+                                s.list_again = true;
+                            }
                         });
                     });
                     ui_kit::text(ui, tr_by_id(if has_keychain { "ui.ai_key_note" } else { "ui.ai_no_keychain" }), ui_kit::Text::Note("keychain"));
@@ -2144,6 +2162,26 @@ fn add_agent(app: &mut SolveApp) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// egui id for the Add agent API key field (one call site so focus checks stay stable).
+pub(crate) fn add_key_field_id() -> egui::Id {
+    egui::Id::unique("sc_ai_add_key")
+}
+
+/// Leading and trailing whitespace and line breaks from the system clipboard, for the API key field.
+pub(crate) fn trim_pasted_api_key(text: &str) -> String {
+    text.trim().trim_matches(|c: char| c == '\n' || c == '\r').to_string()
+}
+
+/// Set `key` from clipboard text; returns false when nothing usable remains after trimming.
+pub(crate) fn apply_pasted_api_key(key: &mut String, clip: &str) -> bool {
+    let trimmed = trim_pasted_api_key(clip);
+    if trimmed.is_empty() {
+        return false;
+    }
+    *key = trimmed;
+    true
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -3440,6 +3478,16 @@ mod card_tests {
         h.step(&json!({"click":{"handle":"prefs:ai_service_tier:openai-custom:ultrafast"}})).unwrap();
         h.frames(2);
         assert_eq!(h.app.preferences.agent_service_tiers.get("openai-custom").copied(), Some(agents::ServiceTier::Ultrafast));
+    }
+
+    #[test]
+    fn add_agent_paste_puts_trimmed_clipboard_text_into_the_key_field() {
+        let mut key = String::new();
+        assert!(apply_pasted_api_key(&mut key, "  sk-live-abc\n\r"));
+        assert_eq!(key, "sk-live-abc");
+        assert!(!apply_pasted_api_key(&mut key, "  \n "));
+        assert_eq!(key, "sk-live-abc", "whitespace-only paste leaves the key");
+        assert_eq!(trim_pasted_api_key(" \r\n\tkey\t\n"), "key");
     }
 
     /// #26214: a connection test the operating system has no thread for ends with that reason at
